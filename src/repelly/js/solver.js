@@ -31,6 +31,13 @@
   var UNTANGLE_UNTIL = 0.7;
   var PULL_SLACK = 2;
   var STALL_SWEEPS = 20;
+  // Obstacle kinds, as bits of an obstacle's `kind` and a label's `avoid`.
+  var KIND_POINT = 1;
+  // Lines are a preference: a label that cannot clear one may still cover it
+  // rather than another label.
+  var KIND_LINE = 2;
+  var KIND_RECT = 4;
+  var AVOID_ALL = 7;
 
   function atLeastOne(v) {
     return v > 1 ? v : 1;
@@ -59,6 +66,9 @@
   // plain array scans with no hashing and no callbacks.
   function ObstacleGrid(obstacles) {
     var n = obstacles && obstacles.x ? obstacles.x.length : 0;
+    var kinds = obstacles && obstacles.kind;
+    // Every kind present, so labels can skip checks for kinds that are not.
+    this.kinds = 0;
     this.n = n;
     this.maxR = 0;
     this.ranges = new Int32Array(0);
@@ -88,11 +98,14 @@
     this.x = new Float64Array(n);
     this.y = new Float64Array(n);
     this.r = new Float64Array(n);
+    this.kind = new Uint8Array(n);
     for (var k = 0; k < n; k++) {
       var at = fill[cellOf[k]]++;
       this.x[at] = obstacles.x[k];
       this.y[at] = obstacles.y[k];
       this.r[at] = obstacles.r[k];
+      this.kind[at] = kinds ? kinds[k] : KIND_POINT;
+      this.kinds |= this.kind[at];
     }
     this.minX = minX;
     this.minY = minY;
@@ -257,6 +270,10 @@
     var random = createRandom(opts.seed == null ? 42 : opts.seed);
     var started = clock();
     var grid = new ObstacleGrid(input.obstacles);
+    // Boxes to keep clear of, such as annotations and legends: few, so scanned.
+    var rects = input.rects || { x0: [], y0: [], x1: [], y1: [] };
+    var rectCount = rects.x0.length;
+    var present = grid.kinds | (rectCount ? KIND_RECT : 0);
 
     var px = new Float64Array(n);
     var py = new Float64Array(n);
@@ -267,6 +284,7 @@
     var tx = new Float64Array(n);
     var ty = new Float64Array(n);
     var pointPad = new Float64Array(n);
+    var avoid = new Uint8Array(n);
     var sumX = 0;
     var sumY = 0;
 
@@ -275,6 +293,9 @@
       hw[s] = spec.width / 2;
       hh[s] = spec.height / 2;
       pointPad[s] = spec.pointPadding || 0;
+      // Kinds absent from this solve are dropped, so a plot without lines or
+      // boxes runs exactly the checks it did before they existed.
+      avoid[s] = (spec.avoid == null ? AVOID_ALL : spec.avoid) & present;
       moveX[s] = spec.direction === 'y' ? 0 : 1;
       moveY[s] = spec.direction === 'x' ? 0 : 1;
       tx[s] = targetX(spec);
@@ -407,10 +428,12 @@
     function resolveObstacles(i) {
       var hits = 0;
       var pad = pointPad[i];
-      var gx = grid.x, gy = grid.y, gr = grid.r, ranges = grid.ranges;
-      var count = grid.slices(px[i] - hw[i], py[i] - hh[i], px[i] + hw[i], py[i] + hh[i], pad);
+      var mask = avoid[i];
+      var gx = grid.x, gy = grid.y, gr = grid.r, gk = grid.kind, ranges = grid.ranges;
+      var count = mask ? grid.slices(px[i] - hw[i], py[i] - hh[i], px[i] + hw[i], py[i] + hh[i], pad) : 0;
       for (var s = 0; s < count; s++) {
         for (var k = ranges[2 * s], end = ranges[2 * s + 1]; k < end; k++) {
+          if (!(gk[k] & mask)) continue;
           var r = gr[k] + pad;
           var overlapX = Math.min(px[i] + hw[i], gx[k] + r) - Math.max(px[i] - hw[i], gx[k] - r);
           if (overlapX <= 0) continue;
@@ -427,7 +450,42 @@
           }
         }
       }
+      if (mask & KIND_RECT) hits += resolveRects(i);
       return hits;
+    }
+
+    // Pushes label i out of every box it overlaps, along the shorter way out.
+    function resolveRects(i) {
+      var hits = 0;
+      var pad = pointPad[i];
+      for (var k = 0; k < rectCount; k++) {
+        var x0 = rects.x0[k] - pad, x1 = rects.x1[k] + pad;
+        var y0 = rects.y0[k] - pad, y1 = rects.y1[k] + pad;
+        var left = px[i] + hw[i] - x0;
+        var right = x1 - (px[i] - hw[i]);
+        if (left <= 0 || right <= 0) continue;
+        var up = py[i] + hh[i] - y0;
+        var down = y1 - (py[i] - hh[i]);
+        if (up <= 0 || down <= 0) continue;
+        hits++;
+        var outX = Math.min(left, right);
+        var outY = Math.min(up, down);
+        if (moveX[i] && (!moveY[i] || outX < outY)) {
+          px[i] += left < right ? -(left + EPSILON) : right + EPSILON;
+        } else if (moveY[i]) {
+          py[i] += up < down ? -(up + EPSILON) : down + EPSILON;
+        }
+      }
+      return hits;
+    }
+
+    function touchesRect(i, x, y) {
+      var pad = pointPad[i];
+      for (var k = 0; k < rectCount; k++) {
+        if (x + hw[i] > rects.x0[k] - pad && x - hw[i] < rects.x1[k] + pad &&
+            y + hh[i] > rects.y0[k] - pad && y - hh[i] < rects.y1[k] + pad) return true;
+      }
+      return false;
     }
 
     // Moves a label towards its target. Unless nudged, the target is the label's
@@ -516,25 +574,32 @@
     var placed = new BoxGrid(px, py, hw, hh, active);
     for (var g = 0; g < m; g++) placed.add(active[g]);
 
-    function fitsAt(i, x, y, ignore) {
+    // `mask` narrows the obstacle kinds label i must keep clear of here.
+    function fitsAt(i, x, y, ignore, mask) {
       var area = labels[i].bounds || bounds;
       if (x - hw[i] < area.x0 || x + hw[i] > area.x1 ||
           y - hh[i] < area.y0 || y + hh[i] > area.y1) {
         return false;
       }
-      return !touchesLabel(i, x, y, ignore) && !touchesPoint(i, x, y);
+      return !touchesLabel(i, x, y, ignore) && !touchesPoint(i, x, y, mask);
     }
 
     function touchesLabel(i, x, y, ignore) {
       return placed.count(x, y, hw[i], hh[i], i, ignore, 0) > 0;
     }
 
-    function touchesPoint(i, x, y) {
+    // Whether label i at (x, y) covers anything it avoids other than labels:
+    // a marker, a line or a box.
+    function touchesPoint(i, x, y, only) {
       var pad = pointPad[i];
-      var gx = grid.x, gy = grid.y, gr = grid.r, ranges = grid.ranges;
+      var mask = only == null ? avoid[i] : avoid[i] & only;
+      if (!mask) return false;
+      if ((mask & KIND_RECT) && touchesRect(i, x, y)) return true;
+      var gx = grid.x, gy = grid.y, gr = grid.r, gk = grid.kind, ranges = grid.ranges;
       var count = grid.slices(x - hw[i], y - hh[i], x + hw[i], y + hh[i], pad);
       for (var s = 0; s < count; s++) {
         for (var k = ranges[2 * s], end = ranges[2 * s + 1]; k < end; k++) {
+          if (!(gk[k] & mask)) continue;
           var r = gr[k] + pad;
           if (Math.abs(x - gx[k]) < hw[i] + r && Math.abs(y - gy[k]) < hh[i] + r) return true;
         }
@@ -577,6 +642,10 @@
       // RESCUE_EXTRA_RINGS further rings are tried for a spot whose leader
       // crosses nothing; failing that, the free spot with fewest crossings wins.
       var bestX = 0, bestY = 0, bestCross = Infinity, lastRing = RING_COUNT;
+      // Failing a spot clear of everything, the nearest one that covers only
+      // lines, which beats covering a label, a marker or a box.
+      var hard = avoid[i] & ~KIND_LINE;
+      var softX = 0, softY = 0, soft = false;
       for (var ring = 1; ring <= lastRing; ring++) {
         for (var t = 0; t < RING_ANGLES; t++) {
           // 0, +1, -1, +2, -2, ... steps away from the starting angle.
@@ -584,7 +653,14 @@
           var theta = start + (t & 1 ? step : -step) * (2 * Math.PI / RING_ANGLES);
           var x = tx[i] + (moveX[i] ? Math.cos(theta) * (hw[i] + ring * stepX) : 0);
           var y = ty[i] + (moveY[i] ? Math.sin(theta) * (hh[i] + ring * stepY) : 0);
-          if (!fitsAt(i, x, y, -1)) continue;
+          if (!fitsAt(i, x, y, -1)) {
+            if (!soft && hard !== avoid[i] && fitsAt(i, x, y, -1, hard)) {
+              soft = true;
+              softX = x;
+              softY = y;
+            }
+            continue;
+          }
           if (bestCross === Infinity) lastRing = Math.min(RING_COUNT, ring + RESCUE_EXTRA_RINGS);
           var crossings = crossingsAt(i, x, y);
           if (crossings < bestCross) {
@@ -601,6 +677,12 @@
         py[i] = bestY;
         placed.move(i);
         return true;
+      }
+      // Only worth a move when the label now covers more than lines.
+      if (soft && !fitsAt(i, px[i], py[i], -1, hard)) {
+        px[i] = softX;
+        py[i] = softY;
+        placed.move(i);
       }
       return false;
     }
@@ -710,12 +792,15 @@
     var colliding = new Uint8Array(n);
     var overlapsLabel = new Uint8Array(n);
     var overlapsPoint = new Uint8Array(n);
+    var overlapsLine = new Uint8Array(n);
     for (var f = 0; f < m; f++) {
       var final = active[f];
       if (!isColliding(final)) continue;
       colliding[final] = 1;
       overlapsLabel[final] = touchesLabel(final, px[final], py[final], -1) ? 1 : 0;
-      overlapsPoint[final] = touchesPoint(final, px[final], py[final]) ? 1 : 0;
+      // Markers and boxes; lines, being a preference, are reported apart.
+      overlapsPoint[final] = touchesPoint(final, px[final], py[final], ~KIND_LINE) ? 1 : 0;
+      overlapsLine[final] = touchesPoint(final, px[final], py[final], KIND_LINE) ? 1 : 0;
     }
 
     return {
@@ -724,6 +809,7 @@
       kept: kept,
       colliding: colliding,
       overlapsLabel: overlapsLabel,
+      overlapsLine: overlapsLine,
       overlapsPoint: overlapsPoint,
       sweeps: sweeps,
       elapsedMs: clock() - started

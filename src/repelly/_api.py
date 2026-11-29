@@ -105,6 +105,8 @@ def add_text_repel(
     seed: int = 42,
     min_segment_length: float = 6.0,
     avoid_points: bool = True,
+    avoid_lines: bool = True,
+    avoid_layout: bool = True,
     drop_unresolved: bool = False,
     font: Mapping[str, Any] | None = None,
     segment: Mapping[str, Any] | None = None,
@@ -218,6 +220,13 @@ def add_text_repel(
         Hide the connector when the label is closer than this many pixels.
     avoid_points:
         Keep labels off every marker in the subplot, labelled or not.
+    avoid_lines:
+        Keep labels off the lines of line traces in the subplot, including the
+        line through a label's own point.
+    avoid_layout:
+        Keep labels off the figure's own annotations, the outlines of its
+        shapes, such as threshold lines, and a legend inside the plot. Filled
+        shapes without an outline, such as shaded bands, may be covered.
     drop_unresolved:
         Hide labels that still overlap another label after solving.
     font:
@@ -277,6 +286,8 @@ def add_label_repel(
     seed: int = 42,
     min_segment_length: float = 6.0,
     avoid_points: bool = True,
+    avoid_lines: bool = True,
+    avoid_layout: bool = True,
     drop_unresolved: bool = False,
     font: Mapping[str, Any] | None = None,
     segment: Mapping[str, Any] | None = None,
@@ -311,6 +322,8 @@ _SOLVER_OPTIONS = (
     "seed",
     "min_segment_length",
     "avoid_points",
+    "avoid_lines",
+    "avoid_layout",
     "drop_unresolved",
 )
 
@@ -553,6 +566,9 @@ def _validate_solver(solver: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("max_iter must be a positive integer")
     if not isinstance(solver["seed"], numbers.Integral):
         raise ValueError("seed must be an integer")
+    for name in ("avoid_points", "avoid_lines", "avoid_layout", "drop_unresolved"):
+        if not isinstance(solver[name], bool):
+            raise TypeError(f"{name} must be True or False")
     for name, minimum in (("max_overlaps", 0), ("max_labels", 1)):
         value = solver[name]
         if value is not None and (

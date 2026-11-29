@@ -138,7 +138,7 @@ def _warn_about_labels(stats: dict[str, int]) -> None:
     on_points = stats.get("onPoints", 0)
     if on_points:
         warnings.warn(
-            f"{on_points} repelly labels still cover a data point; "
+            f"{on_points} repelly labels still cover a point, line or other element; "
             "there may be no free space nearby",
             stacklevel=3,
         )

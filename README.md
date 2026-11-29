@@ -13,7 +13,8 @@
 ## Features
 
 - Labels are solved in the browser and re-solved on zoom, pan, resize and animation.
-- Labels stay clear of each other and of every marker in the subplot.
+- Labels stay clear of each other, of markers and lines, and of your own annotations,
+  shape outlines and an in-plot legend.
 - They are native Plotly annotations, so they appear in the modebar's PNG download.
 - Works with `plotly.express`, including facets, animations and `scattergl`.
 - Supports linear, log, date, category and reversed axes.
@@ -301,6 +302,8 @@ fixed, if you need one to pass elsewhere.
 | `seed` | `42` | Makes placement reproducible |
 | `min_segment_length` | `6` | Hide the connector below this distance in pixels |
 | `avoid_points` | `True` | Keep labels off every marker in the subplot |
+| `avoid_lines` | `True` | Keep labels off the lines of line traces; a label with no room left covers a line rather than another label |
+| `avoid_layout` | `True` | Keep labels off your own annotations, shape outlines such as threshold lines, and a legend inside the plot; filled bands without an outline may be covered |
 | `drop_unresolved` | `False` | Hide labels that still overlap after solving |
 | `font`, `segment` | Plotly defaults | Styling; `segment` takes `color`, `width`, `arrowhead`, `arrowsize` |
 | `align` | `"center"` | Line up the lines of a multi-line label: `"left"`, `"center"` or `"right"` |
@@ -309,12 +312,19 @@ fixed, if you need one to pass elsewhere.
 ## Diagnostics
 
 Labels that are hidden by `max_overlaps`, or that still overlap another label or cover a
-data point after solving, are reported with a warning in the browser console. `bake`, `to_image` and `write_image`
-raise the same information as a Python warning.
+marker, annotation, shape outline or legend after solving, are reported with a warning in
+the browser console. `bake`, `to_image` and `write_image` raise the same information as a
+Python warning. Avoiding lines is a preference rather than a rule, so a label left on a
+line is not reported.
 
 ## Limitations
 
-- Only cartesian `scatter` and `scattergl` traces can be labelled from traces.
+- Only cartesian `scatter` and `scattergl` traces can be labelled from traces, and only
+  their markers and lines are avoided; bars, areas under `fill` and other trace types are
+  not.
+- Avoiding lines reads every point of every line trace on each solve, which takes about
+  1 ms per 10,000 points on a typical laptop. For series of millions of points,
+  `avoid_lines=False` keeps zooming quick.
 - `FigureWidget` is not supported.
 - A custom Plotly renderer registered after importing repelly draws labels from the next
   call to `add_text_repel`, `add_label_repel` or `repelly.show`.

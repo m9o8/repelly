@@ -41,6 +41,13 @@
   var SCRIPT_SCALE = 0.7;
   var DEFAULT_RADIUS = 3;
   var DEDUPE_CELL = 3;
+  // Line obstacles: spacing between samples, and padding beyond half the width.
+  var LINE_SPACING = 6;
+  var LINE_PAD = 0.5;
+  // Obstacle kinds, as bits; the solver reads the same values.
+  var KIND_POINT = 1;
+  var KIND_LINE = 2;
+  var KIND_LAYOUT = 4;
   var SVG_NS = 'http://www.w3.org/2000/svg';
   var ENTITIES = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&#39;': "'" };
 
@@ -108,7 +115,8 @@
       traces: (gd.data || []).map(function (t) { return t.visible === undefined ? true : t.visible; }).join(),
       frame: String(activeFrame(gd, state, cfg)),
       size: size.join('|'),
-      ranges: ranges.join('|')
+      ranges: ranges.join('|'),
+      layout: layoutSignature(gd)
     };
   }
 
@@ -174,26 +182,17 @@
   // Marker positions per panel, thinned to one entry per small pixel cell so
   // the obstacle count is bounded by the panel area rather than the data size.
   function collectObstacles(gd) {
-    var full = gd._fullLayout;
     var panels = {};
-    (gd._fullData || []).forEach(function (trace) {
-      if (trace.visible !== true) return;
-      if (trace.type !== 'scatter' && trace.type !== 'scattergl') return;
+    eachScatter(gd, function (trace, xa, ya, key) {
       if (String(trace.mode).indexOf('markers') === -1) return;
-      var xa = full[axisName(trace.xaxis || 'x')];
-      var ya = full[axisName(trace.yaxis || 'y')];
-      if (!xa || !ya) return;
-      var key = panelKey(xa, ya);
       var cells = panels[key] || (panels[key] = new Map());
       var n = trace._length || (trace.y ? trace.y.length : 0);
+      var toX = pixelMapper(xa), toY = pixelMapper(ya);
+      var x1 = xa._offset + xa._length, y1 = ya._offset + ya._length;
       for (var i = 0; i < n; i++) {
-        var xv = trace.x ? trace.x[i] : (trace.x0 || 0) + i * (trace.dx || 1);
-        var yv = trace.y ? trace.y[i] : (trace.y0 || 0) + i * (trace.dy || 1);
-        var relX = xa.d2p(xv);
-        var relY = ya.d2p(yv);
-        if (!(relX >= 0 && relX <= xa._length && relY >= 0 && relY <= ya._length)) continue;
-        var px = xa._offset + relX;
-        var py = ya._offset + relY;
+        var px = toX(traceValue(trace, 'x', i));
+        var py = toY(traceValue(trace, 'y', i));
+        if (!(px >= xa._offset && px <= x1 && py >= ya._offset && py <= y1)) continue;
         var radius = markerRadius(trace.marker || {}, i);
         var cell = Math.floor(px / DEDUPE_CELL) * 100000 + Math.floor(py / DEDUPE_CELL);
         var existing = cells.get(cell);
@@ -201,6 +200,260 @@
       }
     });
     return panels;
+  }
+
+  function eachScatter(gd, visit) {
+    var full = gd._fullLayout;
+    (gd._fullData || []).forEach(function (trace) {
+      if (trace.visible !== true) return;
+      if (trace.type !== 'scatter' && trace.type !== 'scattergl') return;
+      var xa = full[axisName(trace.xaxis || 'x')];
+      var ya = full[axisName(trace.yaxis || 'y')];
+      if (!xa || !ya) return;
+      visit(trace, xa, ya, panelKey(xa, ya));
+    });
+  }
+
+  // Converts trace values to page pixels along an axis. Plotly's d2p checks
+  // and rounds every value, which dominates on large traces, so numbers on
+  // linear and log axes use the axis scale directly; anything else, such as
+  // dates and categories, goes through d2p.
+  function pixelMapper(axis) {
+    var offset = axis._offset;
+    var m = axis._m, b = axis._b;
+    var slow = function (v) { return offset + axis.d2p(v); };
+    if (!Number.isFinite(m) || !Number.isFinite(b)) return slow;
+    if (axis.type === 'linear') {
+      return function (v) { return typeof v === 'number' ? offset + b + m * v : slow(v); };
+    }
+    if (axis.type === 'log') {
+      return function (v) {
+        if (typeof v !== 'number') return slow(v);
+        return v > 0 ? offset + b + m * Math.log10(v) : NaN;
+      };
+    }
+    return slow;
+  }
+
+  function traceValue(trace, axis, i) {
+    var values = trace[axis];
+    return values ? values[i] : (trace[axis + '0'] || 0) + i * (trace['d' + axis] || 1);
+  }
+
+  // Points along the lines of line traces, LINE_SPACING apart and thinned to
+  // one per cell of that size, so a dense series costs no more than a sparse
+  // one. A label is taller than the gaps, so it cannot slip through a line.
+  function collectLines(gd) {
+    var panels = {};
+    eachScatter(gd, function (trace, xa, ya, key) {
+      if (String(trace.mode).indexOf('lines') === -1) return;
+      var line = trace.line || {};
+      var width = line.width == null ? 2 : line.width;
+      if (!(width > 0)) return;
+      var sink = panels[key] || (panels[key] = new Map());
+      var sampler = new LineSampler(sink, width / 2 + LINE_PAD, {
+        x0: xa._offset, x1: xa._offset + xa._length,
+        y0: ya._offset, y1: ya._offset + ya._length
+      });
+      var shape = line.shape || 'linear';
+      var n = trace._length || (trace.y ? trace.y.length : 0);
+      var toX = pixelMapper(xa), toY = pixelMapper(ya);
+      var xs = trace.x, ys = trace.y;
+      var lastX = NaN, lastY = NaN;
+      for (var i = 0; i < n; i++) {
+        var x = toX(xs ? xs[i] : traceValue(trace, 'x', i));
+        var y = toY(ys ? ys[i] : traceValue(trace, 'y', i));
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+          if (!trace.connectgaps) {
+            lastX = lastY = NaN;
+            sampler.lastCell = NaN;
+          }
+          continue;
+        }
+        if (Number.isFinite(lastX)) stepTo(sampler, lastX, lastY, x, y, shape);
+        lastX = x;
+        lastY = y;
+      }
+    });
+    return panels;
+  }
+
+  // Samples the path Plotly draws from one point to the next.
+  function stepTo(sampler, ax, ay, bx, by, shape) {
+    if (shape === 'hv') {
+      sampler.segment(ax, ay, bx, ay);
+      sampler.segment(bx, ay, bx, by);
+    } else if (shape === 'vh') {
+      sampler.segment(ax, ay, ax, by);
+      sampler.segment(ax, by, bx, by);
+    } else if (shape === 'hvh') {
+      var mx = (ax + bx) / 2;
+      sampler.segment(ax, ay, mx, ay);
+      sampler.segment(mx, ay, mx, by);
+      sampler.segment(mx, by, bx, by);
+    } else if (shape === 'vhv') {
+      var my = (ay + by) / 2;
+      sampler.segment(ax, ay, ax, my);
+      sampler.segment(ax, my, bx, my);
+      sampler.segment(bx, my, bx, by);
+    } else {
+      // Splines are sampled along their chords.
+      sampler.segment(ax, ay, bx, by);
+    }
+  }
+
+  // Places samples along segments inside `box` into `sink`, one per cell. A
+  // dense series has many segments per cell, so the cell of the last sample
+  // is remembered and repeats skip the map.
+  function LineSampler(sink, radius, box) {
+    this.sink = sink;
+    this.radius = radius;
+    this.box = box;
+    this.lastCell = NaN;
+  }
+
+  LineSampler.prototype.add = function (x, y) {
+    var cell = Math.floor(x / LINE_SPACING) * 100000 + Math.floor(y / LINE_SPACING);
+    if (cell === this.lastCell) return;
+    this.lastCell = cell;
+    var existing = this.sink.get(cell);
+    if (!existing || existing[2] < this.radius) this.sink.set(cell, [x, y, this.radius]);
+  };
+
+  // Samples the part of a segment inside the box (Liang-Barsky clipping), so
+  // a segment from far outside the view costs only its visible length.
+  LineSampler.prototype.segment = function (ax, ay, bx, by) {
+    var box = this.box;
+    var dx = bx - ax, dy = by - ay;
+    var inside = ax >= box.x0 && ax <= box.x1 && ay >= box.y0 && ay <= box.y1 &&
+      bx >= box.x0 && bx <= box.x1 && by >= box.y0 && by <= box.y1;
+    // Most segments of a dense series: inside, and shorter than the spacing.
+    // Their start is the previous segment's end, already added, except after
+    // a break in the line.
+    if (inside && dx < LINE_SPACING && dx > -LINE_SPACING && dy < LINE_SPACING && dy > -LINE_SPACING) {
+      if (this.lastCell !== this.lastCell) this.add(ax, ay);
+      this.add(bx, by);
+      return;
+    }
+    var t0 = 0, t1 = 1;
+    if (!inside) {
+      var range = clipRange(-dx, ax - box.x0, t0, t1);
+      if (!range) return;
+      range = clipRange(dx, box.x1 - ax, range[0], range[1]);
+      if (!range) return;
+      range = clipRange(-dy, ay - box.y0, range[0], range[1]);
+      if (!range) return;
+      range = clipRange(dy, box.y1 - ay, range[0], range[1]);
+      if (!range) return;
+      t0 = range[0];
+      t1 = range[1];
+    }
+    var length = Math.sqrt(dx * dx + dy * dy) * (t1 - t0);
+    var steps = Math.max(1, Math.ceil(length / LINE_SPACING));
+    for (var s = 0; s <= steps; s++) {
+      var f = t0 + (t1 - t0) * (s / steps);
+      this.add(ax + dx * f, ay + dy * f);
+    }
+  };
+
+  // One Liang-Barsky edge test: narrows [t0, t1], or returns null when the
+  // segment lies wholly outside that edge. Only reached for segments that
+  // leave the box, which are few.
+  function clipRange(p, q, t0, t1) {
+    if (p === 0) return q < 0 ? null : [t0, t1];
+    var t = q / p;
+    if (p < 0) {
+      if (t > t1) return null;
+      return [Math.max(t0, t), t1];
+    }
+    if (t < t0) return null;
+    return [t0, Math.min(t1, t)];
+  }
+
+  function addSample(sink, x, y, radius) {
+    var cell = Math.floor(x / LINE_SPACING) * 100000 + Math.floor(y / LINE_SPACING);
+    var existing = sink.get(cell);
+    if (!existing || existing[2] < radius) sink.set(cell, [x, y, radius]);
+  }
+
+  // The user's own annotations, shapes and legends, as Plotly drew them, so
+  // every axis type and reference is already resolved. Outlines become line
+  // samples; annotation boxes and legends become boxes. A filled shape without
+  // an outline, such as a shaded band, is a backdrop that labels may cover.
+  function collectLayout(gd) {
+    var samples = new Map();
+    var rects = [];
+    var annotations = gd._fullLayout.annotations || [];
+    var nodes = gd.querySelectorAll('.shapelayer path, g.annotation');
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      if (node.tagName.toLowerCase() === 'path') {
+        sampleOutline(node, samples);
+        continue;
+      }
+      var options = annotations[Number(node.getAttribute('data-index'))];
+      if (!options || (options.name || '').indexOf(NAME_PREFIX) === 0) continue;
+      var bg = node.querySelector('rect.bg');
+      var rect = bg && boxOf(bg);
+      if (rect) rects.push(rect);
+      var arrow = node.querySelector('.annotation-arrow-g path');
+      if (arrow) sampleOutline(arrow, samples);
+    }
+    var legends = gd.querySelectorAll('.legend > rect.bg');
+    for (var l = 0; l < legends.length; l++) {
+      var legend = boxOf(legends[l]);
+      if (legend) rects.push(legend);
+    }
+    return { samples: Array.from(samples.values()), rects: rects };
+  }
+
+  // The bounding box of an SVG element in the coordinates labels are placed in.
+  function boxOf(element) {
+    if (typeof element.getBBox !== 'function') return null;
+    var local = element.getBBox();
+    if (!(local.width > 0 && local.height > 0)) return null;
+    var matrix = element.getCTM();
+    if (!matrix) return null;
+    var xs = [], ys = [];
+    [[local.x, local.y], [local.x + local.width, local.y],
+     [local.x, local.y + local.height], [local.x + local.width, local.y + local.height]]
+      .forEach(function (corner) {
+        xs.push(matrix.a * corner[0] + matrix.c * corner[1] + matrix.e);
+        ys.push(matrix.b * corner[0] + matrix.d * corner[1] + matrix.f);
+      });
+    return [Math.min.apply(null, xs), Math.min.apply(null, ys),
+            Math.max.apply(null, xs), Math.max.apply(null, ys)];
+  }
+
+  function sampleOutline(path, sink) {
+    var style = path.style || {};
+    var width = parseFloat(style.strokeWidth);
+    var opacity = style.strokeOpacity === '' ? 1 : parseFloat(style.strokeOpacity);
+    if (!(width > 0) || !(opacity > 0) || !style.stroke || style.stroke === 'none' ||
+        typeof path.getTotalLength !== 'function') return;
+    var matrix = path.getCTM();
+    if (!matrix) return;
+    var length = path.getTotalLength();
+    if (!(length > 0)) return;
+    var steps = Math.ceil(length / LINE_SPACING);
+    var radius = width / 2 + LINE_PAD;
+    for (var s = 0; s <= steps; s++) {
+      var point = path.getPointAtLength(length * s / steps);
+      addSample(sink, matrix.a * point.x + matrix.c * point.y + matrix.e,
+        matrix.b * point.x + matrix.d * point.y + matrix.f, radius);
+    }
+  }
+
+  // Changes to the user's annotations, shapes or legend move the obstacles,
+  // so they count as a change worth solving again for.
+  function layoutSignature(gd) {
+    var layout = gd.layout || {};
+    var own = (layout.annotations || []).filter(function (a) { return !isOurs(a); });
+    try {
+      return JSON.stringify([own, layout.shapes || [], layout.showlegend, layout.legend || null]);
+    } catch (error) {
+      return '';
+    }
   }
 
   function matchRadius(cells, x, y) {
@@ -276,8 +529,11 @@
     var frame = activeFrame(gd, state, cfg);
     var ctx = measureContext();
     var obstacles = {};
-    var useObstacles = cfg.layers.some(function (l) { return l.solver.avoid_points; });
-    var cells = useObstacles ? collectObstacles(gd) : {};
+    var wanted = 0;
+    cfg.layers.forEach(function (l) { wanted |= avoidMask(l.solver); });
+    var cells = wanted & KIND_POINT ? collectObstacles(gd) : {};
+    var lines = wanted & KIND_LINE ? collectLines(gd) : {};
+    var layout = wanted & KIND_LAYOUT ? collectLayout(gd) : { samples: [], rects: [] };
     var panels = {};
 
     cfg.layers.forEach(function (layer, layerIndex) {
@@ -359,6 +615,7 @@
             pull: solver.force_pull,
             push: solver.force,
             pointPadding: solver.point_padding,
+            avoid: avoidMask(solver),
             radius: radius,
             startDx: warm ? warm[0] : undefined,
             startDy: warm ? warm[1] : undefined
@@ -368,14 +625,42 @@
     });
 
     Object.keys(panels).forEach(function (key) {
-      var list = cells[key] ? Array.from(cells[key].values()) : [];
+      var b = panels[key].bounds;
+      var x = [], y = [], r = [], kind = [];
+      var add = function (list, type) {
+        list.forEach(function (o) {
+          if (o[0] < b.x0 || o[0] > b.x1 || o[1] < b.y0 || o[1] > b.y1) return;
+          x.push(o[0]);
+          y.push(o[1]);
+          r.push(o[2]);
+          kind.push(type);
+        });
+      };
+      if (cells[key]) add(Array.from(cells[key].values()), KIND_POINT);
+      if (lines[key]) add(Array.from(lines[key].values()), KIND_LINE);
+      add(layout.samples, KIND_LAYOUT);
+      var near = layout.rects.filter(function (q) {
+        return q[2] > b.x0 && q[0] < b.x1 && q[3] > b.y0 && q[1] < b.y1;
+      });
       obstacles[key] = {
-        x: list.map(function (o) { return o[0]; }),
-        y: list.map(function (o) { return o[1]; }),
-        r: list.map(function (o) { return o[2]; })
+        points: { x: x, y: y, r: r, kind: kind },
+        rects: {
+          x0: near.map(function (q) { return q[0]; }),
+          y0: near.map(function (q) { return q[1]; }),
+          x1: near.map(function (q) { return q[2]; }),
+          y1: near.map(function (q) { return q[3]; })
+        }
       };
     });
     return { panels: panels, obstacles: obstacles };
+  }
+
+  // What a call's labels keep clear of, as obstacle kind bits. Configurations
+  // stored before a setting existed get its default, which is to avoid.
+  function avoidMask(solver) {
+    return (solver.avoid_points === false ? 0 : KIND_POINT) |
+      (solver.avoid_lines === false ? 0 : KIND_LINE) |
+      (solver.avoid_layout === false ? 0 : KIND_LAYOUT);
   }
 
   // Applies each call's max_labels to that call's labels in this panel.
@@ -489,7 +774,8 @@
       var result = Solver.solve({
         labels: entries.map(function (e) { return e.spec; }),
         bounds: panel.bounds,
-        obstacles: collected.obstacles[key],
+        obstacles: collected.obstacles[key].points,
+        rects: collected.obstacles[key].rects,
         options: solveOptions(entries, exact, isInitialSolve(entries, state.trigger))
       });
 
@@ -528,7 +814,7 @@
     }
     if (stats.onPoints > state.reported.onPoints) {
       state.reported.onPoints = stats.onPoints;
-      console.warn('repelly: ' + stats.onPoints + ' labels still cover a data point. ' +
+      console.warn('repelly: ' + stats.onPoints + ' labels still cover a point, line or other element. ' +
         'There may be no free space nearby; consider showing fewer labels.');
     }
   }
@@ -898,7 +1184,8 @@
     var parts = captureParts(gd, state, cfg);
     var prev = state.parts;
     var trigger = null;
-    if (!prev || prev.config !== parts.config || prev.count !== parts.count || prev.traces !== parts.traces) {
+    if (!prev || prev.config !== parts.config || prev.count !== parts.count || prev.traces !== parts.traces ||
+        prev.layout !== parts.layout) {
       trigger = 'render';
       if (prev && prev.config !== parts.config) {
         state.previous = {};

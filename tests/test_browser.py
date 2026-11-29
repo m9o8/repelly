@@ -949,12 +949,16 @@ def marker_carpet():
 def test_label_on_a_data_point_is_not_called_an_overlap(page, tmp_path):
     messages = collect_warnings(page)
     render(page, add_text_repel(marker_carpet(), [0.5], [0.5], ["label"]), tmp_path)
-    assert [m for m in messages if "1 labels still cover a data point" in m]
+    assert [
+        m
+        for m in messages
+        if "1 labels still cover a point, line or other element" in m
+    ]
     assert not [m for m in messages if "still overlap" in m]
 
 
 def test_bake_reports_labels_on_data_points(chrome_path):
-    with pytest.warns(UserWarning, match="still cover a data point"):
+    with pytest.warns(UserWarning, match="still cover a point, line"):
         bake(add_text_repel(marker_carpet(), [0.5], [0.5], ["label"]))
 
 
@@ -1290,3 +1294,232 @@ def test_labels_without_clickable_capture_no_clicks(page, tmp_path):
     render(page, add_text_repel(fig, [1, 2], [1, 2], ["alpha", "beta"]), tmp_path)
     assert all("captureevents" not in a for a in ours(page))
     assert all("hovertext" not in a for a in ours(page))
+
+
+# Lines, shapes, annotations and legends as obstacles
+
+# Label boxes in screen pixels, from the annotations repelly drew.
+LABEL_BOXES = f"""() => {{
+  const gd = {GD};
+  return Array.from(gd.querySelectorAll('g.annotation')).filter(node => {{
+    const options = gd._fullLayout.annotations[Number(node.getAttribute('data-index'))];
+    return options && (options.name || '').startsWith('repelly-');
+  }}).map(node => {{
+    const r = node.querySelector('rect.bg').getBoundingClientRect();
+    return [r.left, r.top, r.right, r.bottom];
+  }});
+}}"""
+
+# Points every 2 px along the drawn paths that match a selector.
+PATH_POINTS = """(selector) => {
+  const points = [];
+  document.querySelectorAll(selector).forEach(path => {
+    const m = path.getScreenCTM();
+    const length = path.getTotalLength();
+    for (let s = 0; s <= length; s += 2) {
+      const p = path.getPointAtLength(s);
+      points.push([m.a * p.x + m.c * p.y + m.e, m.b * p.x + m.d * p.y + m.f]);
+    }
+  });
+  return points;
+}"""
+
+BOX_OF = """(selector) => Array.from(document.querySelectorAll(selector)).map(el => {
+  const r = el.getBoundingClientRect();
+  return [r.left, r.top, r.right, r.bottom];
+})"""
+
+
+def labels_on_paths(page, selector):
+    """How many labels cover a point of a drawn path, by more than a pixel."""
+    points = page.evaluate(PATH_POINTS, selector)
+    return sum(
+        any(b[0] + 1 < x < b[2] - 1 and b[1] + 1 < y < b[3] - 1 for x, y in points)
+        for b in page.evaluate(LABEL_BOXES)
+    )
+
+
+def labels_on_boxes(page, selector):
+    """How many labels overlap an element matching a selector."""
+    boxes = page.evaluate(BOX_OF, selector)
+    return sum(
+        any(
+            a[0] < b[2] - 1 and b[0] < a[2] - 1 and a[1] < b[3] - 1 and b[1] < a[3] - 1
+            for b in boxes
+        )
+        for a in page.evaluate(LABEL_BOXES)
+    )
+
+
+def wave_lines(shape="linear", offset=2.5, **options):
+    """Four waves, labelled at points of the second; ``offset`` spaces them."""
+    import math
+
+    xs = [i / 20 for i in range(201)]
+    fig = go.Figure()
+    for k in range(4):
+        ys = [math.sin(x * (1 + 0.3 * k) + k) + k * offset for x in xs]
+        fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line_shape=shape))
+    fig.update_layout(width=800, height=500, showlegend=False)
+    picks = list(range(5, 200, 16))
+    return add_text_repel(
+        fig,
+        [xs[i] for i in picks],
+        [math.sin(xs[i] * 1.3 + 1) + offset for i in picks],
+        [f"peak {i}" for i in picks],
+        max_overlaps=None,
+        **options,
+    )
+
+
+def label_pairs_overlapping(page):
+    return len(overlaps(page.evaluate(BOXES)))
+
+
+@pytest.mark.parametrize("shape", ["linear", "hv", "spline"])
+def test_labels_keep_off_lines(page, tmp_path, shape):
+    render(page, wave_lines(shape), tmp_path)
+    assert page.evaluate(COUNT_OURS) == 13
+    assert labels_on_paths(page, ".scatterlayer .js-line") == 0
+    assert label_pairs_overlapping(page) == 0
+    assert page.console_errors == []
+
+
+def test_avoid_lines_false_lets_labels_cover_lines(page, tmp_path):
+    render(page, wave_lines(avoid_lines=False), tmp_path)
+    assert labels_on_paths(page, ".scatterlayer .js-line") > 0
+
+
+def test_crowded_lines_never_cost_label_overlaps(page, tmp_path):
+    # Crossing waves leave gaps barely taller than a label. Labels that find no
+    # gap cover a line rather than each other, without a warning.
+    messages = collect_warnings(page)
+    render(page, wave_lines(offset=0, avoid_lines=False), tmp_path)
+    ignoring = labels_on_paths(page, ".scatterlayer .js-line")
+    render(page, wave_lines(offset=0), tmp_path)
+    avoiding = labels_on_paths(page, ".scatterlayer .js-line")
+    assert label_pairs_overlapping(page) == 0
+    assert avoiding <= ignoring // 2
+    assert not [m for m in messages if "cover a point" in m]
+
+
+def test_lines_with_gaps_and_scattergl(page, tmp_path):
+    xs = list(range(40))
+    ys = [None if i % 10 == 5 else (i % 7) for i in xs]
+    fig = go.Figure(go.Scattergl(x=xs, y=ys, mode="lines+markers"))
+    picks = [i for i in xs if ys[i] is not None][::4]
+    render(
+        page,
+        add_text_repel(fig, picks, [ys[i] for i in picks], [f"p{i}" for i in picks]),
+        tmp_path,
+    )
+    assert page.evaluate(COUNT_OURS) == len(picks)
+    assert page.console_errors == []
+
+
+def crowd_near(y_line):
+    xs = [1 + 0.05 * i for i in range(20)]
+    ys = [y_line + (0.02 if i % 2 else -0.02) for i in range(20)]
+    fig = go.Figure(go.Scatter(x=xs, y=ys, mode="markers"))
+    fig.update_layout(width=800, height=500, yaxis_range=[0, 2])
+    return fig, xs, ys
+
+
+def test_labels_keep_off_threshold_lines(page, tmp_path):
+    fig, xs, ys = crowd_near(1)
+    fig.add_hline(y=1, line_width=2, line_dash="dash")
+    fig.add_vline(x=1.5, line_width=2)
+    names = [f"g{i}" for i in range(20)]
+    render(page, add_text_repel(fig, xs, ys, names, max_overlaps=None), tmp_path)
+    assert labels_on_paths(page, ".shapelayer path") == 0
+
+
+def test_filled_bands_do_not_move_labels(page, tmp_path):
+    fig, xs, ys = crowd_near(1)
+    names = [f"g{i}" for i in range(20)]
+    render(page, add_text_repel(fig, xs, ys, names), tmp_path)
+    plain = {a["name"]: (a["ax"], a["ay"]) for a in ours(page)}
+    fig.add_vrect(x0=1.2, x1=1.6, fillcolor="orange", opacity=0.3, line_width=0)
+    render(page, add_text_repel(fig, xs, ys, names), tmp_path)
+    assert {a["name"]: (a["ax"], a["ay"]) for a in ours(page)} == plain
+
+
+def annotated_crowd(**options):
+    fig, xs, ys = crowd_near(1)
+    fig.add_annotation(
+        x=1.45,
+        y=1.08,
+        text="An important<br>region of interest",
+        showarrow=True,
+        ax=0,
+        ay=-30,
+        bgcolor="white",
+        bordercolor="black",
+        borderwidth=1,
+    )
+    names = [f"g{i}" for i in range(20)]
+    return add_text_repel(fig, xs, ys, names, max_overlaps=None, **options)
+
+
+USER_ANNOTATION_BG = "g.annotation[data-index='0'] rect.bg"
+
+
+def test_labels_keep_off_the_users_annotations(page, tmp_path):
+    render(page, annotated_crowd(), tmp_path)
+    assert labels_on_boxes(page, USER_ANNOTATION_BG) == 0
+    assert (
+        labels_on_paths(page, "g.annotation[data-index='0'] .annotation-arrow-g path")
+        == 0
+    )
+
+
+def test_avoid_layout_false_lets_labels_cover_annotations(page, tmp_path):
+    render(page, annotated_crowd(avoid_layout=False), tmp_path)
+    assert labels_on_boxes(page, USER_ANNOTATION_BG) > 0
+
+
+def test_moving_an_annotation_solves_again(page, tmp_path):
+    render(page, annotated_crowd(), tmp_path)
+    page.evaluate(
+        f"() => Plotly.relayout({GD}, {{'annotations[0].y': 0.9, 'annotations[0].ay': 40}})"
+    )
+    page.wait_for_timeout(200)
+    wait_settled(page)
+    assert labels_on_boxes(page, USER_ANNOTATION_BG) == 0
+
+
+def test_labels_keep_off_a_legend_inside_the_plot(page, tmp_path):
+    xs = [0.05 * i for i in range(20)]
+    fig = go.Figure(
+        [
+            go.Scatter(
+                x=xs,
+                y=[1.9 - 0.01 * i for i in range(20)],
+                mode="markers",
+                name="upper series",
+            ),
+            go.Scatter(x=xs, y=[0.2] * 20, mode="markers", name="lower series"),
+        ]
+    )
+    fig.update_layout(
+        width=800,
+        height=500,
+        yaxis_range=[0, 2],
+        showlegend=True,
+        legend={
+            "x": 0.01,
+            "y": 0.99,
+            "bgcolor": "white",
+            "bordercolor": "black",
+            "borderwidth": 1,
+        },
+    )
+    names = [f"upper {i}" for i in range(20)]
+    render(
+        page,
+        add_text_repel(
+            fig, xs, [1.9 - 0.01 * i for i in range(20)], names, max_overlaps=None
+        ),
+        tmp_path,
+    )
+    assert labels_on_boxes(page, ".legend > rect.bg") == 0
