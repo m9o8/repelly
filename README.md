@@ -87,6 +87,77 @@ plain figures and `plotly.io`:
 
 ## Usage
 
+### Data frames
+
+Pass `data` to use column names, as in `plotly.express`. Any data frame that
+[narwhals](https://narwhals-dev.github.io/narwhals/) supports works, including pandas,
+polars and pyarrow:
+
+```python
+fig = add_text_repel(fig, "x", "y", "gene", data=df, priority="score")
+```
+
+Every parameter that takes one value per label accepts a column name. For `direction`
+and `color`, a string that is one of their own values stays a value: `direction="x"` is
+a direction, and `color="red"` reads a column named `red` only if `data` has one. Series
+and arrays from pandas, polars and pyarrow also work without `data`.
+
+### Updating and removing labels
+
+Give a set of labels a `name` to replace it later: adding labels under a name already in
+the figure replaces them in place. `remove_repel` takes them out again, all or by name.
+Both accept a figure dict, so a Dash callback can work on the graph's current figure:
+
+```python
+from repelly import remove_repel
+
+
+@app.callback(
+    Output("graph", "figure"), Input("genes", "value"), State("graph", "figure")
+)
+def update(genes, figure):
+    if not genes:
+        return remove_repel(figure, "genes")
+    rows = df[df.gene.isin(genes)]
+    return add_text_repel(figure, rows.x, rows.y, rows.gene, name="genes")
+```
+
+### Hover and click
+
+`hovertext` shows text when the pointer is over a label, styled by `hoverlabel`.
+`clickable=True` makes labels respond to clicks, which Plotly reports as a
+`plotly_clickannotation` event and Dash as the graph's `clickAnnotationData`.
+`clicked_label` turns that into the label, with the matching entry of `ids`:
+
+```python
+from repelly import clicked_label
+
+fig = add_text_repel(
+    fig,
+    "x",
+    "y",
+    "gene",
+    data=df,
+    hovertext="description",
+    ids="gene_id",
+    clickable=True,
+    name="genes",
+)
+
+
+@app.callback(
+    Output("details", "children"),
+    Input("graph", "clickAnnotationData"),
+    State("graph", "figure"),
+)
+def show_details(click, figure):
+    label = clicked_label(figure, click)
+    return None if label is None else describe(label.id)
+```
+
+`ClickedLabel` also gives the label's `text`, its point's `x` and `y`, and `point`, the
+point's row among the values given or its point number in the trace.
+
 ### Boxed labels
 
 `add_label_repel` takes the same arguments and draws each label on a filled box:
@@ -206,6 +277,8 @@ fixed, if you need one to pass elsewhere.
 
 | Argument | Default | Purpose |
 | --- | --- | --- |
+| `data` | none | Data frame whose column names the per-label parameters may then use |
+| `name` | none | Name of this set of labels; adding under the same name replaces it |
 | `row`, `col`, `secondary_y`, `xref`, `yref` | primary axes | Target subplot for explicit `x` and `y` |
 | `selector` | all traces | Which traces to label when `x` and `y` are omitted |
 | `priority` | none | Higher values survive culling first |
@@ -218,6 +291,9 @@ fixed, if you need one to pass elsewhere.
 | `color` | font colour | Text colour; one value, one per label, or `"trace"` to match each point when labelling traces |
 | `nudge_x`, `nudge_y` | `0` | Preferred offset from the point in pixels, positive right and up; one value or one per label |
 | `xlim`, `ylim` | plot area | `(low, high)` data values labels must stay within; `None` leaves a side open |
+| `hovertext`, `hoverlabel` | none | Text shown when hovering over a label, one per label, and its Plotly `hoverlabel` style |
+| `clickable` | `False` | Labels respond to clicks, for `plotly_clickannotation`, Dash's `clickAnnotationData` and `clicked_label` |
+| `ids` | none | A value per label, such as a row key, that `clicked_label` returns |
 | `max_overlaps` | `10` | Drop a label starting on more than this many higher-priority labels; `None` keeps all |
 | `max_labels` | none | Maximum labels per subplot from this call, by priority |
 | `max_iter`, `max_time_ms` | `400`, `40` | Solver limits for one solve; time in milliseconds |

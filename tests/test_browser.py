@@ -1100,10 +1100,20 @@ def crowded_figure(kind):
         return add_label_repel(
             fig, xs, ys, names, label={"bgcolor": "lightyellow", "borderwidth": 2}
         )
+    if kind == "interactive":
+        return add_label_repel(
+            fig,
+            xs,
+            ys,
+            names,
+            name="genes",
+            hovertext=[f"about {n}" for n in names],
+            clickable=True,
+        )
     return add_text_repel(fig, xs, ys, names)
 
 
-@pytest.mark.parametrize("kind", ["text", "boxed", "log"])
+@pytest.mark.parametrize("kind", ["text", "boxed", "log", "interactive"])
 def test_zoom_moves_labels_in_place_as_plotly_would_draw_them(page, tmp_path, kind):
     render(page, crowded_figure(kind), tmp_path)
     page.evaluate(SPY_LABEL_RELAYOUTS)
@@ -1195,3 +1205,88 @@ def test_labels_are_solved_again_when_fonts_load(page, tmp_path):
     page.wait_for_function("() => window.__solves > 0", timeout=5000)
     wait_settled(page)
     assert page.console_errors == []
+
+
+def label_centre(page, text):
+    box = next(b for b in page.evaluate(BOXES) if b["text"] == text)
+    return (box["left"] + box["right"]) / 2, (box["top"] + box["bottom"]) / 2
+
+
+def interactive_figure():
+    fig = go.Figure(go.Scatter(x=[1, 2, 3], y=[1, 2, 3], mode="markers"))
+    return add_label_repel(
+        fig,
+        [1, 2, 3],
+        [1, 2, 3],
+        ["alpha", "beta", "gamma"],
+        name="genes",
+        hovertext=["first gene", "", "third gene"],
+        hoverlabel={"bgcolor": "rgb(255, 250, 205)"},
+        clickable=True,
+    )
+
+
+def hover_text(page):
+    return page.evaluate(
+        "() => Array.from(document.querySelectorAll('.hoverlayer .hovertext'))"
+        ".map(node => node.textContent).join('|')"
+    )
+
+
+def test_labels_show_their_hover_text(page, tmp_path):
+    render(page, interactive_figure(), tmp_path)
+    assert [a["name"] for a in ours(page)] == [
+        "repelly-genes-0",
+        "repelly-genes-1",
+        "repelly-genes-2",
+    ]
+    page.mouse.move(*label_centre(page, "alpha"))
+    page.wait_for_function(
+        "() => document.querySelector('.hoverlayer .hovertext') !== null"
+    )
+    assert hover_text(page) == "first gene"
+    background = page.evaluate(
+        "() => document.querySelector('.hoverlayer .hovertext path').style.fill"
+    )
+    assert background == "rgb(255, 250, 205)"
+
+    # An empty entry shows no hover text.
+    page.mouse.move(5, 5)
+    page.wait_for_timeout(200)
+    page.mouse.move(*label_centre(page, "beta"))
+    page.wait_for_timeout(300)
+    assert hover_text(page) == ""
+    assert page.console_errors == []
+
+
+def test_hover_text_follows_labels_moved_in_place(page, tmp_path):
+    render(page, crowded_figure("interactive"), tmp_path)
+    page.evaluate(SPY_LABEL_RELAYOUTS)
+    zoom(page, 0.97)
+    assert page.evaluate("() => window.__labelRelayouts") == 0
+    page.mouse.move(*label_centre(page, "gene-17"))
+    page.wait_for_function(
+        "() => document.querySelector('.hoverlayer .hovertext') !== null"
+    )
+    assert hover_text(page) == "about gene-17"
+
+
+def test_clicking_a_label_fires_plotly_clickannotation(page, tmp_path):
+    render(page, interactive_figure(), tmp_path)
+    page.evaluate(
+        f"() => {{ window.__clicks = [];"
+        f"{GD}.on('plotly_clickannotation', e => window.__clicks.push(e.annotation.name)); }}"
+    )
+    page.mouse.click(*label_centre(page, "gamma"))
+    page.mouse.click(*label_centre(page, "beta"))
+    assert page.evaluate("() => window.__clicks") == [
+        "repelly-genes-2",
+        "repelly-genes-1",
+    ]
+
+
+def test_labels_without_clickable_capture_no_clicks(page, tmp_path):
+    fig = go.Figure(go.Scatter(x=[1, 2], y=[1, 2], mode="markers"))
+    render(page, add_text_repel(fig, [1, 2], [1, 2], ["alpha", "beta"]), tmp_path)
+    assert all("captureevents" not in a for a in ours(page))
+    assert all("hovertext" not in a for a in ours(page))

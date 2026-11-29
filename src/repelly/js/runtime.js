@@ -325,12 +325,15 @@
         var size = measure(ctx, text, font);
         var px = xa._offset + relX;
         var py = ya._offset + relY;
-        var id = layerIndex + '-' + i;
+        // A named layer keeps its labels' names, and their warm starts, when
+        // other layers are added or removed; clicked_label reads them back.
+        var id = (layer.name != null ? layer.name : layerIndex) + '-' + i;
         var warm = state.previous[id];
         var radius = matchRadius(cells[key], px, py);
 
         panel.entries.push({
           id: id,
+          index: i,
           layer: layer,
           text: text,
           xa: xa,
@@ -455,6 +458,10 @@
       standoff: radius
     };
     if (layer.align) annotation.align = layer.align;
+    var hovertext = layer.hovertext == null ? null : at(layer.hovertext, entry.index);
+    if (hovertext) annotation.hovertext = hovertext;
+    if (hovertext && layer.hoverlabel) annotation.hoverlabel = layer.hoverlabel;
+    if (layer.clickable) annotation.captureevents = true;
     if (layer.font || entry.color) {
       annotation.font = Object.assign({}, layer.font, entry.color ? { color: entry.color } : null);
     }

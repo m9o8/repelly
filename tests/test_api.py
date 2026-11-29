@@ -234,7 +234,8 @@ def test_trace_mode_rejects_non_cartesian():
         (([1], [2], ["a"]), {"segment": {"colour": "red"}}, ValueError, "segment"),
         (([1], [2], ["a"]), {"row": 1}, ValueError, "row and col"),
         (([1], [2], ["a"]), {"selector": {"name": "x"}}, ValueError, "selector"),
-        (([1], [2], ""), {}, TypeError, "text must be a sequence"),
+        (([1], [2], ""), {}, TypeError, "text is the string ''; pass data="),
+        (([1], [2], 5), {}, TypeError, "text must be a sequence"),
         (([None], [None], ["a"]), {}, ValueError, "no labels"),
     ],
 )
@@ -244,8 +245,8 @@ def test_invalid_arguments(base, args, kwargs, error, message):
 
 
 def test_rejects_non_figure():
-    with pytest.raises(TypeError, match="plotly Figure"):
-        add_text_repel({"data": []}, [1], [2], ["a"])
+    with pytest.raises(TypeError, match="plotly Figure or dict"):
+        add_text_repel([1, 2], [1], [2], ["a"])
 
 
 def test_label_style_keys_validated(base):
@@ -435,7 +436,8 @@ def test_trace_mode_callable_nudge():
     [
         ({"nudge_x": [1]}, ValueError, "nudge_x has 1"),
         ({"nudge_y": ["a", "b"]}, ValueError, "nudge_y values must be numbers"),
-        ({"nudge_x": "a"}, TypeError, "nudge_x must be a sequence"),
+        ({"nudge_x": "a"}, TypeError, "nudge_x is a string; pass data="),
+        ({"nudge_x": {"a": 1}}, TypeError, "nudge_x must be a sequence"),
         ({"xlim": (1, 2, 3)}, ValueError, "xlim must have two"),
         ({"ylim": 5}, TypeError, "ylim must be a sequence"),
     ],
