@@ -6,20 +6,33 @@
 [![License: GPL v3+](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](https://github.com/m9o8/repelly/blob/main/LICENSE)
 
 **Repelling, non-overlapping text labels for Plotly in Python**, in the spirit of R's
-[ggrepel](https://ggrepel.slowkow.com/).
+[ggrepel](https://ggrepel.slowkow.com/). One call labels your points, keeps the labels
+readable as you zoom, and leaves the rest of your chart alone.
 
-![Volcano plot with repelled gene labels](https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/volcano.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/volcano-dark.png">
+  <img alt="Volcano plot with gene labels that avoid each other, the points, the threshold lines and the legend" src="https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/volcano.png">
+</picture>
 
-## Features
+## Why repelly
 
-- Labels are solved in the browser and re-solved on zoom, pan, resize and animation.
-- Labels stay clear of each other, of markers and lines, and of your own annotations,
-  shape outlines and an in-plot legend.
-- They are native Plotly annotations, so they appear in the modebar's PNG download.
-- Works with `plotly.express`, including facets, animations and `scattergl`.
-- Supports linear, log, date, category and reversed axes.
-- Runs in HTML files, the browser, notebooks, Dash and Streamlit, and exports to static
-  images.
+Plotly places text labels where you put them, so in a crowded chart they pile up.
+repelly moves each label to a free spot nearby and draws a leader line back to its point:
+
+![Plotly's own text labels overlap; repelly's labels do not](https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/before-after.png)
+
+- **[Clear of everything](https://github.com/m9o8/repelly#avoiding-lines-and-layout):**
+  labels avoid each other, markers and lines, and your own annotations, threshold lines
+  and legend.
+- **Live:** labels are placed in the browser and follow zoom, pan, resize and animation.
+- **Native:** they are ordinary Plotly annotations, so they appear in the modebar's PNG
+  download and in static image export.
+- **Fits your workflow:** `plotly.express`, facets, animations, `scattergl`, data frames
+  from pandas, polars or pyarrow, and every axis type.
+- **[Interactive](https://github.com/m9o8/repelly#interactive-apps):** labels can carry
+  hover text, respond to clicks, and be replaced or removed by name, which suits Dash.
+- **[Runs anywhere Plotly does](https://github.com/m9o8/repelly#output):** HTML files,
+  notebooks, Dash, Streamlit and static images.
 
 ## Installation
 
@@ -53,7 +66,7 @@ df = pd.DataFrame(
 )
 
 fig = px.scatter(df, x="x", y="y")
-fig = add_text_repel(fig, df.x, df.y, df.gene)
+fig = add_text_repel(fig, "x", "y", "gene", data=df)
 fig.show()
 ```
 
@@ -61,32 +74,25 @@ fig.show()
 returned value. The labels live in the figure's `layout.meta`, so they survive copies,
 `go.Figure(fig)` and JSON round trips.
 
-### Plain figures and `plotly.io`
+## Gallery
 
-The returned figure is a `RepelFigure`, a `go.Figure` whose `show`, `to_html`,
-`write_html`, `to_image` and `write_image` methods include the labels. You can also use
-plain figures and `plotly.io`:
+<table>
+  <tr>
+    <td><a href="https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/labels-off-lines.png"><img alt="Event labels kept clear of every line of a time series" src="https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/labels-off-lines.png"></a></td>
+    <td><a href="https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/line-end-labels.png"><img alt="Labels at the ends of lines, stacked in a gutter" src="https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/line-end-labels.png"></a></td>
+    <td><a href="https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/labels-off-layout.png"><img alt="Labels clear of threshold lines, an annotation and the legend" src="https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/labels-off-layout.png"></a></td>
+  </tr>
+  <tr>
+    <td align="center"><a href="https://github.com/m9o8/repelly#avoiding-lines-and-layout">Clear of every line</a></td>
+    <td align="center"><a href="https://github.com/m9o8/repelly#labels-at-line-ends">Labels at line ends</a></td>
+    <td align="center"><a href="https://github.com/m9o8/repelly#avoiding-lines-and-layout">Clear of your annotations</a></td>
+  </tr>
+</table>
 
-- **Display works for any figure.** Importing repelly teaches Plotly's renderers to draw
-  the labels, so `pio.show(fig)`, `go.Figure(fig).show()` and notebook display all work.
-  Figures without labels are rendered exactly as before.
-- **For HTML and image export of a plain figure**, use repelly's functions. They take the
-  same arguments as their `plotly.io` counterparts and accept any figure or figure dict:
+The full gallery, with interactive versions of these and more, is built by
+`python examples/gallery.py`.
 
-  ```python
-  import repelly
-
-  repelly.write_html(fig, "plot.html")
-  repelly.write_image(fig, "plot.png", width=800, height=500)
-  # also repelly.to_html, repelly.to_image and repelly.show
-  ```
-
-- **To make Plotly's own export include labels**, for example when another library calls
-  `fig.write_html` for you, opt in once with `repelly.patch_plotly()`. After that,
-  `plotly.io.to_html`, `write_html`, `to_image` and `write_image`, and the figure methods
-  of the same names, include the labels. `repelly.patch_plotly(False)` undoes it.
-
-## Usage
+## Basics
 
 ### Data frames
 
@@ -102,6 +108,86 @@ Every parameter that takes one value per label accepts a column name. For `direc
 and `color`, a string that is one of their own values stays a value: `direction="x"` is
 a direction, and `color="red"` reads a column named `red` only if `data` has one. Series
 and arrays from pandas, polars and pyarrow also work without `data`.
+
+### Labelling existing traces
+
+Omit `x` and `y` to label the points of scatter traces already in the figure. This is the
+simplest route for facets and animations. Labels hide when their trace is hidden from the
+legend, and each animation frame gets its own labels.
+
+```python
+fig = px.scatter(df, x="gdpPercap", y="lifeExp", facet_col="continent", text="country")
+fig.update_traces(mode="markers")  # repelly draws the text
+fig = add_text_repel(fig)
+
+fig = px.scatter(df, x="x", y="y", custom_data=["name"])
+fig = add_text_repel(fig, text=lambda trace: trace.customdata[:, 0])
+```
+
+`text` defaults to each trace's `text`, then `hovertext`. Narrow the traces with
+`selector`, `row` and `col`.
+
+### Boxed labels
+
+`add_label_repel` takes the same arguments and draws each label on a filled box:
+
+```python
+from repelly import add_label_repel
+
+fig = add_label_repel(fig, "x", "y", "gene", data=df, label={"bgcolor": "lightyellow"})
+```
+
+### Avoiding lines and layout
+
+Labels keep clear of more than each other:
+
+- **Markers** of every scatter trace in the subplot, labelled or not (`avoid_points`).
+- **Lines** of line traces, including the line through a label's own point
+  (`avoid_lines`). A label with no room left covers a line rather than another label.
+- **Your layout:** annotations and their arrows, shape outlines such as threshold lines
+  from `add_hline` and `add_vline`, and a legend inside the plot (`avoid_layout`). Filled
+  shapes without an outline, such as bands from `add_vrect`, are backdrops that labels
+  may cover.
+
+All three are on by default and apply to each call's own labels, so one call can avoid
+lines while another ignores them:
+
+```python
+fig.add_hline(y=1.3, line_dash="dot")
+fig = add_text_repel(fig, "x", "y", "gene", data=df, avoid_lines=False)
+```
+
+### Labels at line ends
+
+Label only the last point of each line: points with an empty label get none. Labels
+stay inside the plot area, so first make room right of the data. `xlim` keeps the
+labels in that gutter, `nudge_x` sets the gap in pixels, `direction="y"` lets labels
+move only up and down so they stack, and `color="trace"` matches each line:
+
+```python
+fig = px.line(df, x="date", y="value", color="ticker")
+last = df["date"].max()
+fig.update_xaxes(range=[df["date"].min(), last + pd.Timedelta(days=120)])
+fig = add_text_repel(
+    fig,
+    text=lambda trace: [""] * (len(trace.x) - 1) + [trace.name],
+    direction="y",
+    nudge_x=30,
+    xlim=(last, None),
+    color="trace",
+    max_overlaps=None,
+)
+```
+
+### Subplots
+
+For explicit coordinates, choose the subplot with `row` and `col`, or `xref` and `yref`:
+
+```python
+fig = add_text_repel(fig, x, y, names, row=1, col=2)
+```
+
+## Interactive apps
 
 ### Updating and removing labels
 
@@ -159,64 +245,6 @@ def show_details(click, figure):
 `ClickedLabel` also gives the label's `text`, its point's `x` and `y`, and `point`, the
 point's row among the values given or its point number in the trace.
 
-### Boxed labels
-
-`add_label_repel` takes the same arguments and draws each label on a filled box:
-
-```python
-from repelly import add_label_repel
-
-fig = add_label_repel(fig, df.x, df.y, df.gene, label={"bgcolor": "lightyellow"})
-```
-
-### Labelling existing traces
-
-Omit `x` and `y` to label the points of scatter traces already in the figure. This is the
-simplest route for facets and animations. Labels hide when their trace is hidden from the
-legend, and each animation frame gets its own labels.
-
-```python
-fig = px.scatter(df, x="gdpPercap", y="lifeExp", facet_col="continent", text="country")
-fig.update_traces(mode="markers")  # repelly draws the text
-fig = add_text_repel(fig)
-
-fig = px.scatter(df, x="x", y="y", custom_data=["name"])
-fig = add_text_repel(fig, text=lambda trace: trace.customdata[:, 0])
-```
-
-`text` defaults to each trace's `text`, then `hovertext`. Narrow the traces with
-`selector`, `row` and `col`.
-
-### Labels at line ends
-
-Label only the last point of each line: points with an empty label get none. Labels
-stay inside the plot area, so first make room right of the data. `xlim` keeps the
-labels in that gutter, `nudge_x` sets the gap in pixels, `direction="y"` lets labels
-move only up and down so they stack, and `color="trace"` matches each line:
-
-```python
-fig = px.line(df, x="date", y="value", color="ticker")
-last = df["date"].max()
-fig.update_xaxes(range=[df["date"].min(), last + pd.Timedelta(days=120)])
-fig = add_text_repel(
-    fig,
-    text=lambda trace: [""] * (len(trace.x) - 1) + [trace.name],
-    direction="y",
-    nudge_x=30,
-    xlim=(last, None),
-    color="trace",
-    max_overlaps=None,
-)
-```
-
-### Subplots
-
-For explicit coordinates, choose the subplot with `row` and `col`, or `xref` and `yref`:
-
-```python
-fig = add_text_repel(fig, x, y, names, row=1, col=2)
-```
-
 ### Dash
 
 Call `init_app` once. Figures then work as normal, including as callback outputs:
@@ -253,6 +281,8 @@ Labels re-solve on zoom, resize and reruns, and work with `on_select`, tabs and 
 apps. `init` needs Streamlit 1.52 or newer. It runs repelly's script in the page through
 `st.html(..., unsafe_allow_javascript=True)`.
 
+## Output
+
 ### Notebooks
 
 **JupyterLab** uses its built-in Plotly, so charts work offline and add little to the
@@ -274,7 +304,35 @@ one). Positions are computed for the export size.
 `repelly.bake(fig, width=..., height=...)` returns a plain figure with the positions
 fixed, if you need one to pass elsewhere.
 
-## Options
+### Plain figures and `plotly.io`
+
+The returned figure is a `RepelFigure`, a `go.Figure` whose `show`, `to_html`,
+`write_html`, `to_image` and `write_image` methods include the labels. You can also use
+plain figures and `plotly.io`:
+
+- **Display works for any figure.** Importing repelly teaches Plotly's renderers to draw
+  the labels, so `pio.show(fig)`, `go.Figure(fig).show()` and notebook display all work.
+  Figures without labels are rendered exactly as before.
+- **For HTML and image export of a plain figure**, use repelly's functions. They take the
+  same arguments as their `plotly.io` counterparts and accept any figure or figure dict:
+
+  ```python
+  import repelly
+
+  repelly.write_html(fig, "plot.html")
+  repelly.write_image(fig, "plot.png", width=800, height=500)
+  # also repelly.to_html, repelly.to_image and repelly.show
+  ```
+
+- **To make Plotly's own export include labels**, for example when another library calls
+  `fig.write_html` for you, opt in once with `repelly.patch_plotly()`. After that,
+  `plotly.io.to_html`, `write_html`, `to_image` and `write_image`, and the figure methods
+  of the same names, include the labels. `repelly.patch_plotly(False)` undoes it.
+
+## Reference
+
+<details>
+<summary><b>All options</b> of <code>add_text_repel</code> and <code>add_label_repel</code></summary>
 
 | Argument | Default | Purpose |
 | --- | --- | --- |
@@ -309,7 +367,12 @@ fixed, if you need one to pass elsewhere.
 | `align` | `"center"` | Line up the lines of a multi-line label: `"left"`, `"center"` or `"right"` |
 | `on` | all events | Re-solve on any of `"render"`, `"zoom"`, `"resize"`, `"frame"`; applies to the whole figure, and `None` keeps what an earlier call set; the first render always solves |
 
-## Diagnostics
+`add_label_repel` also takes `label`, the box style: any of `bgcolor`, `bordercolor`,
+`borderwidth` and `borderpad`.
+
+</details>
+
+### Diagnostics
 
 Labels that are hidden by `max_overlaps`, or that still overlap another label or cover a
 marker, annotation, shape outline or legend after solving, are reported with a warning in
@@ -317,7 +380,8 @@ the browser console. `bake`, `to_image` and `write_image` raise the same informa
 Python warning. Avoiding lines is a preference rather than a rule, so a label left on a
 line is not reported.
 
-## Limitations
+<details>
+<summary><b>Limitations</b></summary>
 
 - Only cartesian `scatter` and `scattergl` traces can be labelled from traces, and only
   their markers and lines are avoided; bars, areas under `fill` and other trace types are
@@ -335,6 +399,8 @@ line is not reported.
 - Solving freezes autoranged axes at their current range, because annotations would
   otherwise change the range they were placed in. Double-click still resets the view.
 
+</details>
+
 ## Development
 
 The project uses [pixi](https://pixi.sh). Browser tests need Chrome or Edge installed.
@@ -349,6 +415,9 @@ pixi run check-dist # build and validate the package
 ```
 
 If the commit hook reformats files, stage them and commit again.
+
+`python examples/gallery.py` writes the example gallery to `gallery_output/`, and
+`python examples/gallery.py --readme-images` regenerates the images in this README.
 
 To release, update `__version__` in `src/repelly/__init__.py` and the matching `VERSION`
 in `src/repelly/js/runtime.js`, then publish a GitHub release tagged `vX.Y.Z`.
