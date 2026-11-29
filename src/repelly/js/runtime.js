@@ -32,6 +32,8 @@
 
   var Solver = root.__repellySolver;
   var NAME_PREFIX = 'repelly-';
+  var OWNER = '__repellyPlotly';
+  var CLAIMED = '__repellyClaimed';
   var TRACE_COLOR = 'trace';
   var DEBOUNCE = { render: 0, frame: 0, zoom: 60, resize: 120 };
   var MAX_CHAINED_RUNS = 3;
@@ -566,11 +568,22 @@
     return update;
   }
 
-  function apply(gd, cfg, annotations) {
+  // The Plotly that drew a graph. A page can load a second copy that replaces
+  // the global one, as Plotly's notebook renderer does inside JupyterLab, and
+  // that copy cannot edit a graph it did not draw. Every copy assigned to
+  // window.Plotly marks the graphs it draws (see claimPlotly); a graph drawn
+  // before repelly could watch keeps the copy that was global when first seen.
+  function plotlyFor(gd, state) {
+    if (gd[OWNER]) return gd[OWNER];
+    if (!state.plotly) state.plotly = root.Plotly || null;
+    return state.plotly;
+  }
+
+  function apply(gd, state, cfg, annotations) {
     var kept = ((gd.layout && gd.layout.annotations) || []).filter(function (a) { return !isOurs(a); });
     var update = pinnedRanges(gd, cfg);
     update.annotations = kept.concat(annotations);
-    return root.Plotly.relayout(gd, update);
+    return plotlyFor(gd, state).relayout(gd, update);
   }
 
   // Every field of an annotation except those a move may change: its offset
@@ -795,7 +808,7 @@
       state.pending = true;
       return state.promise;
     }
-    if (!root.Plotly) {
+    if (!plotlyFor(gd, state)) {
       if (!state.warnedNoPlotly) {
         state.warnedNoPlotly = true;
         console.warn('repelly: cannot place labels because this page does not expose Plotly.');
@@ -835,7 +848,7 @@
     }
 
     state.applying = true;
-    state.promise = Promise.resolve(apply(gd, cfg, annotations)).then(
+    state.promise = Promise.resolve(apply(gd, state, cfg, annotations)).then(
       function () { settle(gd, state, runParts); },
       function (error) {
         state.applying = false;
@@ -858,10 +871,10 @@
     state.parts = null;
     state.signature = null;
     state.previous = {};
-    if (!countOurs(gd)) return;
+    if (!countOurs(gd) || !plotlyFor(gd, state)) return;
     var kept = gd.layout.annotations.filter(function (a) { return !isOurs(a); });
     state.applying = true;
-    Promise.resolve(root.Plotly.relayout(gd, { annotations: kept })).then(
+    Promise.resolve(plotlyFor(gd, state).relayout(gd, { annotations: kept })).then(
       function () { state.applying = false; },
       function () { state.applying = false; }
     );
@@ -929,6 +942,7 @@
       retired: false,
       pending: false,
       emitter: gd._ev,
+      plotly: root.Plotly || null,
       parts: null,
       signature: null,
       previous: {},
@@ -1029,7 +1043,51 @@
     });
   }
 
+  // Marks each graph with the Plotly copy that draws it, by wrapping the two
+  // functions that create graphs. Shared by every repelly version on the page,
+  // so a copy is wrapped once.
+  function claimPlotly(plotly) {
+    if (!plotly || typeof plotly !== 'object' || plotly[CLAIMED]) return;
+    ['newPlot', 'react'].forEach(function (name) {
+      var original = plotly[name];
+      if (typeof original !== 'function') return;
+      plotly[name] = function (gd) {
+        var div = typeof gd === 'string' ? document.getElementById(gd) : gd;
+        if (div && typeof div === 'object') div[OWNER] = plotly;
+        return original.apply(this, arguments);
+      };
+    });
+    try {
+      Object.defineProperty(plotly, CLAIMED, { value: true });
+    } catch (error) {
+      // A frozen Plotly cannot be marked; its graphs use the fallback.
+    }
+  }
+
+  // Claims the current global Plotly and any copy assigned to it later, such
+  // as JupyterLab's, which loads only once the first chart is drawn.
+  function watchGlobalPlotly() {
+    claimPlotly(root.Plotly);
+    var existing = Object.getOwnPropertyDescriptor(root, 'Plotly');
+    if (existing && (existing.get || existing.set || !existing.configurable)) return;
+    var current = root.Plotly;
+    try {
+      Object.defineProperty(root, 'Plotly', {
+        configurable: true,
+        enumerable: true,
+        get: function () { return current; },
+        set: function (value) {
+          current = value;
+          claimPlotly(value);
+        }
+      });
+    } catch (error) {
+      // Left as a plain property; graphs use the fallback.
+    }
+  }
+
   watchFonts();
+  watchGlobalPlotly();
 
   root.repelly = {
     version: VERSION,

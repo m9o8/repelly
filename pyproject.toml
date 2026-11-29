@@ -40,7 +40,7 @@ Repository = "https://github.com/m9o8/repelly"
 Issues = "https://github.com/m9o8/repelly/issues"
 
 [dependency-groups]
-test = ["ipython", "numpy", "pandas", "playwright", "pytest"]
+test = ["ipython", "nbformat", "numpy", "pandas", "playwright", "pytest"]
 
 [tool.hatch.version]
 path = "src/repelly/__init__.py"

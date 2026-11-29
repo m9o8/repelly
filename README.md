@@ -56,11 +56,34 @@ fig = add_text_repel(fig, df.x, df.y, df.gene)
 fig.show()
 ```
 
-`add_text_repel` returns a copy of your figure as a `RepelFigure`, so keep the returned
-value. It is a `go.Figure` whose `show`, `to_html`, `write_html`, `to_image` and
-`write_image` methods include the labels. `plotly.io.show(fig)` bypasses them, so call
-the figure's own methods. If an operation hands back a plain `go.Figure`,
-`as_repel_figure(fig)` restores it.
+`add_text_repel` returns a copy of your figure with the labels added, so keep the
+returned value. The labels live in the figure's `layout.meta`, so they survive copies,
+`go.Figure(fig)` and JSON round trips.
+
+### Plain figures and `plotly.io`
+
+The returned figure is a `RepelFigure`, a `go.Figure` whose `show`, `to_html`,
+`write_html`, `to_image` and `write_image` methods include the labels. You can also use
+plain figures and `plotly.io`:
+
+- **Display works for any figure.** Importing repelly teaches Plotly's renderers to draw
+  the labels, so `pio.show(fig)`, `go.Figure(fig).show()` and notebook display all work.
+  Figures without labels are rendered exactly as before.
+- **For HTML and image export of a plain figure**, use repelly's functions. They take the
+  same arguments as their `plotly.io` counterparts and accept any figure or figure dict:
+
+  ```python
+  import repelly
+
+  repelly.write_html(fig, "plot.html")
+  repelly.write_image(fig, "plot.png", width=800, height=500)
+  # also repelly.to_html, repelly.to_image and repelly.show
+  ```
+
+- **To make Plotly's own export include labels**, for example when another library calls
+  `fig.write_html` for you, opt in once with `repelly.patch_plotly()`. After that,
+  `plotly.io.to_html`, `write_html`, `to_image` and `write_image`, and the figure methods
+  of the same names, include the labels. `repelly.patch_plotly(False)` undoes it.
 
 ## Usage
 
@@ -217,6 +240,10 @@ raise the same information as a Python warning.
 
 - Only cartesian `scatter` and `scattergl` traces can be labelled from traces.
 - `FigureWidget` is not supported.
+- A custom Plotly renderer registered after importing repelly draws labels from the next
+  call to `add_text_repel`, `add_label_repel` or `repelly.show`.
+- `patch_plotly` does not reach code that imported a function by name before the call,
+  as in `from plotly.io import write_html`.
 - Configuration lives in `layout.meta`, so that must be unset or a dict. Replacing it
   afterwards removes the labels.
 - Solving freezes autoranged axes at their current range, because annotations would

@@ -20,8 +20,9 @@ from typing import Any
 import plotly.graph_objects as go
 
 from repelly._figure import RepelFigure, as_repel_figure
+from repelly._output import META_KEY
+from repelly._renderers import install as _install_renderers
 
-META_KEY = "repelly"
 SCHEMA_VERSION = 1
 EVENTS = ("render", "zoom", "resize", "frame")
 SUPPORTED_TRACES = ("scatter", "scattergl")
@@ -324,6 +325,9 @@ def _add_layer(
         layer["align"] = align
     layer.update({key: value for key, value in limits.items() if value is not None})
     _store_layer(result, layer, events)
+    # Picks up renderers registered since the last call, so that showing the
+    # figure works with them too.
+    _install_renderers()
     return result
 
 

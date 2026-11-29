@@ -10,15 +10,19 @@
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import plotly.io as pio
 import pytest
+from plotly.offline import get_plotlyjs
 from plotly.subplots import make_subplots
 
+import repelly
 from repelly import __version__, add_label_repel, add_text_repel, bake
+from repelly._renderers import iframe_html
 from repelly._runtime import runtime_js
 
 pytestmark = pytest.mark.browser
@@ -197,7 +201,7 @@ def test_notebook_iframe_renders_labels(page, tmp_path):
     labelled = add_text_repel(fig, xs, ys, names, max_overlaps=None)
     target = tmp_path / "host.html"
     target.write_text(
-        f"<!doctype html><body>{labelled._iframe_html(True, {})}</body>",
+        f"<!doctype html><body>{iframe_html(labelled, SimpleNamespace(include_plotlyjs=True))}</body>",
         encoding="utf-8",
     )
     page.goto(target.as_uri())
@@ -215,9 +219,93 @@ def test_show_passes_runtime_to_browser_renderer(monkeypatch):
         lambda html, *args, **kwargs: opened.append(html),
     )
     fig = go.Figure(go.Scatter(x=[1], y=[1], mode="markers"))
-    add_text_repel(fig, [1], [1], ["a"]).show(renderer="browser")
-    assert len(opened) == 1
-    assert "window.repelly.attach" in opened[0]
+    labelled = add_text_repel(fig, [1], [1], ["a"])
+    labelled.show(renderer="browser")
+    pio.show(go.Figure(labelled), renderer="browser")
+    assert len(opened) == 2
+    assert all("window.repelly.attach" in html for html in opened)
+
+
+def test_plain_figure_html_renders_labels(page, tmp_path):
+    fig, xs, ys, names = dense_figure(8)
+    plain = go.Figure(add_text_repel(fig, xs, ys, names, max_overlaps=None))
+    target = tmp_path / "plot.html"
+    repelly.write_html(plain, target, include_plotlyjs=True)
+    page.goto(target.as_uri())
+    wait_settled(page)
+    assert page.evaluate(COUNT_OURS) == 8
+    assert overlaps(page.evaluate(BOXES)) == []
+
+
+def test_patched_plotly_export_renders_labels(page, tmp_path):
+    fig, xs, ys, names = dense_figure(8)
+    plain = go.Figure(add_text_repel(fig, xs, ys, names, max_overlaps=None))
+    repelly.patch_plotly()
+    try:
+        render(page, plain, tmp_path)
+    finally:
+        repelly.patch_plotly(False)
+    assert page.evaluate(COUNT_OURS) == 8
+
+
+def test_graph_keeps_its_plotly_when_another_copy_loads(page, tmp_path):
+    # The JupyterLab sequence: repelly's script runs first, the extension then
+    # loads its Plotly, and Plotly's notebook renderer loads a second copy that
+    # replaces window.Plotly. The extension keeps drawing with its own copy,
+    # which is the only one that can edit its graphs.
+    fig, xs, ys, names = dense_figure(6)
+    labelled = add_text_repel(fig, xs, ys, names, max_overlaps=None)
+    target = tmp_path / "two.html"
+    target.write_text(
+        "<!doctype html><body>"
+        f"<script>{runtime_js()}\nwindow.repelly.autoAttach();</script>"
+        '<div id="first"></div></body>',
+        encoding="utf-8",
+    )
+    page.goto(target.as_uri())
+    page.add_script_tag(content=get_plotlyjs())
+    page.evaluate("() => { window.firstPlotly = window.Plotly; }")
+    page.add_script_tag(content=get_plotlyjs())
+    assert page.evaluate("() => window.Plotly !== window.firstPlotly")
+    page.evaluate(
+        f"() => {{ const fig = {labelled.to_json()};"
+        "return firstPlotly.newPlot('first', fig.data, fig.layout); }"
+    )
+    wait_settled(page)
+    assert page.evaluate(COUNT_OURS) == 6
+    # A zoom that hides three points makes repelly redraw its labels through
+    # Plotly rather than move them in place.
+    page.evaluate(
+        "() => firstPlotly.relayout(document.getElementById('first'), "
+        "{'xaxis.range': [0.99, 1.05], 'yaxis.range': [0.98, 1.05]})"
+    )
+    page.wait_for_timeout(200)
+    wait_settled(page)
+    assert page.evaluate(COUNT_OURS) == 3
+    assert page.console_errors == []
+
+
+def test_native_script_attaches_to_a_chart_drawn_after_it(page, tmp_path):
+    # JupyterLab: the runtime is displayed just before Plotly's own chart output,
+    # so it must find a chart that appears later in the same page.
+    fig, xs, ys, names = dense_figure(6)
+    labelled = add_text_repel(fig, xs, ys, names, max_overlaps=None)
+    target = tmp_path / "lab.html"
+    target.write_text(
+        "<!doctype html><body>"
+        f"<script>{get_plotlyjs()}</script>"
+        f"<script>{runtime_js()}\nwindow.repelly.autoAttach();</script>"
+        '<div id="later"></div>'
+        "<script>setTimeout(function () {"
+        f"var fig = {labelled.to_json()};"
+        "Plotly.newPlot('later', fig.data, fig.layout);"
+        "}, 300);</script></body>",
+        encoding="utf-8",
+    )
+    page.goto(target.as_uri())
+    wait_settled(page)
+    assert page.evaluate(COUNT_OURS) == 6
+    assert page.console_errors == []
 
 
 @pytest.mark.parametrize(
@@ -876,7 +964,7 @@ def test_iframe_explains_when_plotly_cannot_load(page, tmp_path):
     labelled = add_text_repel(fig, [1], [1], ["a"])
     target = tmp_path / "host.html"
     target.write_text(
-        f"<!doctype html><body>{labelled._iframe_html('cdn', {})}</body>",
+        f"<!doctype html><body>{iframe_html(labelled, SimpleNamespace(include_plotlyjs='cdn'))}</body>",
         encoding="utf-8",
     )
     page.goto(target.as_uri())
@@ -890,7 +978,7 @@ def test_iframe_shows_no_message_when_plotly_loads(page, tmp_path):
     labelled = add_text_repel(fig, [1], [1], ["a"])
     target = tmp_path / "host.html"
     target.write_text(
-        f"<!doctype html><body>{labelled._iframe_html(True, {})}</body>",
+        f"<!doctype html><body>{iframe_html(labelled, SimpleNamespace(include_plotlyjs=True))}</body>",
         encoding="utf-8",
     )
     page.goto(target.as_uri())
@@ -900,7 +988,30 @@ def test_iframe_shows_no_message_when_plotly_loads(page, tmp_path):
 
 
 def test_missing_global_plotly_warns_instead_of_failing(page, tmp_path):
+    # A page that draws with a Plotly it never makes global, such as an app
+    # bundling its own copy, gives repelly nothing to place labels with.
     messages = collect_warnings(page)
+    fig = go.Figure(go.Scatter(x=[1, 2, 3], y=[1, 2, 3], mode="markers"))
+    labelled = add_text_repel(fig, [1, 2, 3], [1, 2, 3], list("abc"))
+    target = tmp_path / "hidden.html"
+    target.write_text(
+        "<!doctype html><body>"
+        f"<script>{get_plotlyjs()}</script>"
+        "<script>window.hiddenPlotly = window.Plotly; delete window.Plotly;</script>"
+        f"<script>{runtime_js()}\nwindow.repelly.autoAttach();</script>"
+        '<div id="g"></div>'
+        f"<script>var fig = {labelled.to_json()};"
+        "hiddenPlotly.newPlot('g', fig.data, fig.layout);</script></body>",
+        encoding="utf-8",
+    )
+    page.goto(target.as_uri())
+    page.wait_for_timeout(600)
+    assert [m for m in messages if "does not expose Plotly" in m]
+    assert page.evaluate(COUNT_OURS) == 0
+    assert page.console_errors == []
+
+
+def test_graph_keeps_its_plotly_after_the_global_goes(page, tmp_path):
     fig = go.Figure(go.Scatter(x=[1, 2, 3], y=[1, 2, 3], mode="markers"))
     render(page, add_text_repel(fig, [1, 2, 3], [1, 2, 3], list("abc")), tmp_path)
     page.evaluate(f"""() => {{
@@ -908,8 +1019,10 @@ def test_missing_global_plotly_warns_instead_of_failing(page, tmp_path):
       delete window.Plotly;
       return plotly.relayout({GD}, {{'xaxis.range': [0.8, 2.6]}});
     }}""")
-    page.wait_for_timeout(400)
-    assert [m for m in messages if "does not expose Plotly" in m]
+    page.wait_for_timeout(200)
+    wait_settled(page)
+    # Point 3 left the view; its label goes, through the graph's own Plotly.
+    assert page.evaluate(COUNT_OURS) == 2
     assert page.console_errors == []
 
 
