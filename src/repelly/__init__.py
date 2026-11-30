@@ -21,7 +21,7 @@ from repelly._output import (
 from repelly._renderers import install as _install_renderers
 from repelly._static import ChromeNotFoundError, bake
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 
 __all__ = [
     "ChromeNotFoundError",
