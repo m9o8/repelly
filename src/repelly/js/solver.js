@@ -23,9 +23,14 @@
   var GOLDEN_ANGLE = 2.399963229728653;
   var EPSILON = 0.01;
   var POLISH_SWEEPS = 60;
+  // Rescue search: how far it reaches, in multiples of the old ring step that
+  // grew with the label's width, and how many rings it may take to get there.
   var RING_COUNT = 10;
+  var RING_LIMIT = 20;
   var RING_ANGLES = 16;
-  var RESCUE_EXTRA_RINGS = 4;
+  // A leader line crossing another costs as much as this many extra pixels
+  // of leader, so a nearby spot with one crossing beats a distant clear one.
+  var CROSSING_COST = 48;
   var UNTANGLE_LIMIT = 400;
   var UNTANGLE_EVERY = 5;
   var UNTANGLE_UNTIL = 0.7;
@@ -611,11 +616,13 @@
       return !fitsAt(i, px[i], py[i], -1);
     }
 
-    // Ring search for labels the relaxation could not free, nearest ring first.
-    // Counts leader lines that the line from label i's anchor to (x, y) crosses.
-    function crossingsAt(i, x, y) {
+    // Counts leader lines that the line from label i's anchor to (x, y) crosses,
+    // stopping once the count reaches `limit`, when the exact number no longer
+    // matters to the caller.
+    function crossingsAt(i, x, y, limit) {
       var ax = labels[i].x, ay = labels[i].y;
       var count = 0;
+      if (limit == null) limit = Infinity;
       for (var c = 0; c < m; c++) {
         var j = active[c];
         if (j === i) continue;
@@ -626,33 +633,77 @@
         var d2 = (x - ax) * (dy - ay) - (y - ay) * (dx - ax);
         var d3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx);
         var d4 = (dx - cx) * (y - cy) - (dy - cy) * (x - cx);
-        if (d1 * d2 < 0 && d3 * d4 < 0) count++;
+        if (d1 * d2 < 0 && d3 * d4 < 0 && ++count >= limit) return count;
       }
       return count;
     }
 
-    // Ring search for labels the relaxation could not free, nearest ring first.
-    // Each ring starts from the side the label already sits on, and prefers a
-    // free spot whose leader line crosses no other.
+    // Where label i lands on one axis once kept inside its own area and the
+    // plot, the plot winning as in clampToBounds.
+    function insideX(i, x) {
+      var own = labels[i].bounds;
+      if (own) x = clampAxis(x, own.x0 + hw[i], own.x1 - hw[i]);
+      return clampAxis(x, bounds.x0 + hw[i], bounds.x1 - hw[i]);
+    }
+
+    function insideY(i, y) {
+      var own = labels[i].bounds;
+      if (own) y = clampAxis(y, own.y0 + hh[i], own.y1 - hh[i]);
+      return clampAxis(y, bounds.y0 + hh[i], bounds.y1 - hh[i]);
+    }
+
+    function clampAxis(value, low, high) {
+      return low > high ? (low + high) / 2 : Math.min(high, Math.max(low, value));
+    }
+
+    // How far the box of label i would sit from its anchor at (x, y): the
+    // length of its leader line.
+    function gapAt(i, x, y) {
+      var gx = Math.max(Math.abs(x - tx[i]) - hw[i], 0);
+      var gy = Math.max(Math.abs(y - ty[i]) - hh[i], 0);
+      return Math.sqrt(gx * gx + gy * gy);
+    }
+
+    // Ring search for labels the relaxation could not free. Rings are spaced
+    // by the label's height whatever its width, so a long label is tried as
+    // close to its point as a short one. Each free spot costs its leader
+    // length plus CROSSING_COST per leader it crosses; the search stops once
+    // no spot on the next ring could cost less than the best found. Each ring
+    // starts from the side the label already sits on.
     function rescue(i) {
-      var stepX = hw[i] * 0.75 + 4;
-      var stepY = hh[i] * 1.25 + 4;
+      var reach = RING_COUNT * Math.max(hw[i] * 0.75 + 4, hh[i] * 1.25 + 4);
+      // At least RING_LIMIT rings' worth of spacing, so a long label that
+      // finds no room does not search many more spots than a short one.
+      var step = Math.max(hh[i] * 1.25 + 4, reach / RING_LIMIT);
+      var rings = Math.ceil(reach / step);
+      var lastX = NaN, lastY = NaN;
       var start = Math.atan2(py[i] - ty[i], px[i] - tx[i]);
-      // Rings are searched outwards. Once one has a free spot, up to
-      // RESCUE_EXTRA_RINGS further rings are tried for a spot whose leader
-      // crosses nothing; failing that, the free spot with fewest crossings wins.
-      var bestX = 0, bestY = 0, bestCross = Infinity, lastRing = RING_COUNT;
+      var bestX = 0, bestY = 0, bestCost = Infinity;
       // Failing a spot clear of everything, the nearest one that covers only
       // lines, which beats covering a label, a marker or a box.
       var hard = avoid[i] & ~KIND_LINE;
       var softX = 0, softY = 0, soft = false;
-      for (var ring = 1; ring <= lastRing; ring++) {
+      for (var ring = 1; ring <= rings; ring++) {
+        var reachX = hw[i] + ring * step;
+        var reachY = hh[i] + ring * step;
+        // Gaps only grow ring by ring, so once this ring's shortest is no
+        // better than the best spot, no later ring can be either.
+        var nearest = Infinity;
         for (var t = 0; t < RING_ANGLES; t++) {
           // 0, +1, -1, +2, -2, ... steps away from the starting angle.
-          var step = (t + 1) >> 1;
-          var theta = start + (t & 1 ? step : -step) * (2 * Math.PI / RING_ANGLES);
-          var x = tx[i] + (moveX[i] ? Math.cos(theta) * (hw[i] + ring * stepX) : 0);
-          var y = ty[i] + (moveY[i] ? Math.sin(theta) * (hh[i] + ring * stepY) : 0);
+          var turn = (t + 1) >> 1;
+          var theta = start + (t & 1 ? turn : -turn) * (2 * Math.PI / RING_ANGLES);
+          // A spot past the edge of the plot is moved back inside, as the
+          // relaxation would, so labels next to an axis keep half of each
+          // ring rather than none of it.
+          var x = insideX(i, tx[i] + (moveX[i] ? Math.cos(theta) * reachX : 0));
+          var y = insideY(i, ty[i] + (moveY[i] ? Math.sin(theta) * reachY : 0));
+          var gap = gapAt(i, x, y);
+          if (gap < nearest) nearest = gap;
+          // Spots moved inside at an edge often repeat the one just tried.
+          if (gap >= bestCost || (x === lastX && y === lastY)) continue;
+          lastX = x;
+          lastY = y;
           if (!fitsAt(i, x, y, -1)) {
             if (!soft && hard !== avoid[i] && fitsAt(i, x, y, -1, hard)) {
               soft = true;
@@ -661,18 +712,19 @@
             }
             continue;
           }
-          if (bestCross === Infinity) lastRing = Math.min(RING_COUNT, ring + RESCUE_EXTRA_RINGS);
-          var crossings = crossingsAt(i, x, y);
-          if (crossings < bestCross) {
-            bestCross = crossings;
+          // Counting stops at the first crossing that would make this spot
+          // no better than the best one.
+          var limit = bestCost === Infinity ? Infinity : Math.ceil((bestCost - gap) / CROSSING_COST);
+          var cost = gap + CROSSING_COST * crossingsAt(i, x, y, limit);
+          if (cost < bestCost) {
+            bestCost = cost;
             bestX = x;
             bestY = y;
-            if (crossings === 0) break;
           }
         }
-        if (bestCross === 0) break;
+        if (nearest >= bestCost) break;
       }
-      if (bestCross < Infinity) {
+      if (bestCost < Infinity) {
         px[i] = bestX;
         py[i] = bestY;
         placed.move(i);

@@ -457,3 +457,42 @@ test('a label that can only cover a line covers it rather than a label', () => {
     assert.strictEqual(result.overlapsLine[i], 1);
   }
 });
+
+// A clump pressed against the left edge, with some labels much longer than
+// the room beside their points, as long country names next to an axis are.
+function edgeClump(seed) {
+  const random = createRandom(seed);
+  const labels = [];
+  const obstacles = { x: [], y: [], r: [] };
+  for (let i = 0; i < 14; i++) {
+    const x = 15 + random() * 60;
+    const y = 220 + random() * 160;
+    labels.push({ x, y, width: i % 4 === 0 ? 150 : 40 + random() * 30, height: 15, radius: 4, pointPadding: 2 });
+    obstacles.x.push(x);
+    obstacles.y.push(y);
+    obstacles.r.push(4);
+  }
+  return { labels, obstacles, bounds: { x0: 0, y0: 0, x1: 700, y1: 600 } };
+}
+
+function leaderLength(label, x, y) {
+  return Math.hypot(
+    Math.max(Math.abs(x - label.x) - label.width / 2, 0),
+    Math.max(Math.abs(y - label.y) - label.height / 2, 0),
+  );
+}
+
+test('long labels beside an edge are rescued close to their points', () => {
+  // The rescue used to space its rings by the label's width, so a long label
+  // jumped 60 px at a time, and dropped every spot past the plot edge.
+  const longest = [];
+  for (let seed = 1; seed <= 20; seed++) {
+    const input = edgeClump(seed);
+    const result = solve({ ...input, options: { ...NO_LIMITS, seed } });
+    assert.strictEqual(overlappingPairs(input.labels, result), 0);
+    longest.push(Math.max(...input.labels.map((l, i) => leaderLength(l, result.x[i], result.y[i]))));
+  }
+  assert.ok(Math.max(...longest) < 150, `longest leader ${Math.max(...longest).toFixed(0)} px`);
+  const mean = longest.reduce((a, b) => a + b, 0) / longest.length;
+  assert.ok(mean < 110, `mean longest leader ${mean.toFixed(0)} px`);
+});

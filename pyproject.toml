@@ -96,6 +96,7 @@ test = "pytest"
 test-js = "node --test tests/js/"
 test-all = { depends-on = ["test", "test-js"] }
 bench = "node benchmarks/solver.js"
+bench-quality = "node benchmarks/quality.js"
 
 [tool.pixi.feature.lint.dependencies]
 pre-commit = "*"
