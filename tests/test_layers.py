@@ -252,3 +252,17 @@ def test_clicked_label_accepts_the_annotation_itself(base):
 def test_clicks_that_are_not_on_a_label(base, click):
     fig = add_text_repel(base, [1], [4], ["a"], name="genes", clickable=True)
     assert clicked_label(fig, click) is None
+
+
+# Side-first placement
+
+
+def test_prefer_sides_is_stored_per_call(base):
+    fig = add_text_repel(base, [1], [4], ["a"])
+    fig = add_text_repel(fig, [2], [5], ["b"], prefer_sides=False)
+    assert [layer["solver"]["prefer_sides"] for layer in layers(fig)] == [True, False]
+
+
+def test_prefer_sides_must_be_a_bool(base):
+    with pytest.raises(TypeError, match="prefer_sides"):
+        add_text_repel(base, [1], [4], ["a"], prefer_sides="yes")

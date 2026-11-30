@@ -615,6 +615,8 @@
             pull: solver.force_pull,
             push: solver.force,
             pointPadding: solver.point_padding,
+            // Configurations stored before prefer_sides existed get its default.
+            sides: solver.prefer_sides !== false,
             avoid: avoidMask(solver),
             radius: radius,
             startDx: warm ? warm[0] : undefined,

@@ -1092,6 +1092,9 @@ def assert_drawn_like_plotly(page):
 
 
 def crowded_figure(kind):
+    # Labels here must move on zoom, to exercise moving them in place. Placed
+    # beside their points, they would keep the same offsets at every zoom.
+    free = {"prefer_sides": False}
     xs = [1 + 0.03 * (i % 7) + 0.004 * (i % 3) for i in range(35)]
     ys = [1 + 0.02 * (i // 7) + 0.003 * (i % 4) for i in range(35)]
     names = [f"gene-{i}" for i in range(35)]
@@ -1102,7 +1105,12 @@ def crowded_figure(kind):
         fig.update_xaxes(type="log")
     if kind == "boxed":
         return add_label_repel(
-            fig, xs, ys, names, label={"bgcolor": "lightyellow", "borderwidth": 2}
+            fig,
+            xs,
+            ys,
+            names,
+            label={"bgcolor": "lightyellow", "borderwidth": 2},
+            **free,
         )
     if kind == "interactive":
         return add_label_repel(
@@ -1113,8 +1121,9 @@ def crowded_figure(kind):
             name="genes",
             hovertext=[f"about {n}" for n in names],
             clickable=True,
+            **free,
         )
-    return add_text_repel(fig, xs, ys, names)
+    return add_text_repel(fig, xs, ys, names, **free)
 
 
 @pytest.mark.parametrize("kind", ["text", "boxed", "log", "interactive"])
@@ -1523,3 +1532,22 @@ def test_labels_keep_off_a_legend_inside_the_plot(page, tmp_path):
         tmp_path,
     )
     assert labels_on_boxes(page, ".legend > rect.bg") == 0
+
+
+def test_isolated_labels_sit_east_of_their_points(page, tmp_path):
+    fig = go.Figure(go.Scatter(x=[1, 2, 3], y=[1, 3, 2], mode="markers"))
+    render(
+        page, add_text_repel(fig, [1, 2, 3], [1, 3, 2], ["a", "bb", "ccc"]), tmp_path
+    )
+    for annotation in ours(page):
+        assert annotation["ax"] > 0, annotation["text"]
+        assert annotation["ay"] == 0, annotation["text"]
+
+
+def test_prefer_sides_false_repels_freely(page, tmp_path):
+    fig = go.Figure(go.Scatter(x=[1, 2, 3], y=[1, 3, 2], mode="markers"))
+    labelled = add_text_repel(
+        fig, [1, 2, 3], [1, 3, 2], ["a", "bb", "ccc"], prefer_sides=False
+    )
+    render(page, labelled, tmp_path)
+    assert any(a["ay"] != 0 for a in ours(page))

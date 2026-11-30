@@ -23,9 +23,21 @@
   var GOLDEN_ANGLE = 2.399963229728653;
   var EPSILON = 0.01;
   var POLISH_SWEEPS = 60;
+  // Rescue search: how far it reaches, in multiples of the old ring step that
+  // grew with the label's width, and how many rings it may take to get there.
   var RING_COUNT = 10;
+  var RING_LIMIT = 20;
   var RING_ANGLES = 16;
-  var RESCUE_EXTRA_RINGS = 4;
+  // A leader line crossing another costs as much as this many extra pixels
+  // of leader, so a nearby spot with one crossing beats a distant clear one.
+  var CROSSING_COST = 48;
+  // Side-first placement: the spots beside a point a label tries, in order,
+  // as unit steps east, north, west, south, then the diagonals (y grows
+  // downwards), and how many neighbouring points leave a label to the
+  // relaxation instead, which keeps leaders in a crowd from crossing.
+  var SIDES = [[1, 0], [0, -1], [-1, 0], [0, 1], [1, -1], [-1, -1], [1, 1], [-1, 1]];
+  var CROWD_LIMIT = 2;
+  var CROWD_MARGIN = 8;
   var UNTANGLE_LIMIT = 400;
   var UNTANGLE_EVERY = 5;
   var UNTANGLE_UNTIL = 0.7;
@@ -357,6 +369,58 @@
       clampToBounds(i0);
     }
 
+    // Side-first placement. In priority order, a label takes the first free
+    // spot right beside its point from SIDES; a nudged label tries only its
+    // target, and a warm-started one tries its previous spot before the
+    // sides. Labels that find a spot read as a tidy layout and usually need no
+    // relaxation at all; the rest are left where they were seeded.
+    if (m) {
+      var anchors = new BoxGrid(tx, ty, hw, hh, active);
+      for (var a1 = 0; a1 < m; a1++) anchors.add(active[a1]);
+      var beside = new BoxGrid(px, py, hw, hh, active);
+      for (var o1 = 0; o1 < order.length; o1++) {
+        // Huge label sets would spend the time budget here; checking the clock
+        // every 256 labels leaves the rest to the relaxation once it is spent.
+        if ((o1 & 255) === 255 && outOfTime()) break;
+        var i1 = order[o1];
+        if (kept[i1] && labels[i1].sides !== false) placeBeside(i1, anchors, beside);
+      }
+    }
+
+    // The spots right beside label i's point, as flat [x, y, x, y, ...], in
+    // SIDES order and limited to the axes the label may move along.
+    function sideSpots(i) {
+      var spots = [];
+      var away = (labels[i].radius || 0) + (labels[i].pointPadding || 0) + 2;
+      for (var k = 0; k < SIDES.length; k++) {
+        var sx = SIDES[k][0], sy = SIDES[k][1];
+        if ((sx && !moveX[i]) || (sy && !moveY[i])) continue;
+        var reach = sx && sy ? away * Math.SQRT1_2 : away;
+        spots.push(insideX(i, tx[i] + sx * (hw[i] + reach)), insideY(i, ty[i] + sy * (hh[i] + reach)));
+      }
+      return spots;
+    }
+
+    function placeBeside(i, anchors, beside) {
+      var label = labels[i];
+      // Labels whose boxes would come within CROWD_MARGIN of this one's, were
+      // each centred on its own point: more than CROWD_LIMIT marks a crowd.
+      if (anchors.count(tx[i], ty[i], hw[i] + CROWD_MARGIN, hh[i] + CROWD_MARGIN, i, -1, CROWD_LIMIT) > CROWD_LIMIT) return;
+      var tries = [];
+      if (Number.isFinite(label.startDx) && Number.isFinite(label.startDy)) tries.push(px[i], py[i]);
+      if (isNudged(label)) tries.push(tx[i], ty[i]);
+      else tries = tries.concat(sideSpots(i));
+      for (var t = 0; t < tries.length; t += 2) {
+        var x = insideX(i, tries[t]);
+        var y = insideY(i, tries[t + 1]);
+        if (beside.count(x, y, hw[i], hh[i], i, -1, 0) > 0 || touchesPoint(i, x, y)) continue;
+        px[i] = x;
+        py[i] = y;
+        beside.add(i);
+        return;
+      }
+    }
+
     function pushApart(i, j) {
       var overlapX = Math.min(px[i] + hw[i], px[j] + hw[j]) - Math.max(px[i] - hw[i], px[j] - hw[j]);
       var overlapY = Math.min(py[i] + hh[i], py[j] + hh[j]) - Math.max(py[i] - hh[i], py[j] - hh[j]);
@@ -611,11 +675,13 @@
       return !fitsAt(i, px[i], py[i], -1);
     }
 
-    // Ring search for labels the relaxation could not free, nearest ring first.
-    // Counts leader lines that the line from label i's anchor to (x, y) crosses.
-    function crossingsAt(i, x, y) {
+    // Counts leader lines that the line from label i's anchor to (x, y) crosses,
+    // stopping once the count reaches `limit`, when the exact number no longer
+    // matters to the caller.
+    function crossingsAt(i, x, y, limit) {
       var ax = labels[i].x, ay = labels[i].y;
       var count = 0;
+      if (limit == null) limit = Infinity;
       for (var c = 0; c < m; c++) {
         var j = active[c];
         if (j === i) continue;
@@ -626,33 +692,77 @@
         var d2 = (x - ax) * (dy - ay) - (y - ay) * (dx - ax);
         var d3 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx);
         var d4 = (dx - cx) * (y - cy) - (dy - cy) * (x - cx);
-        if (d1 * d2 < 0 && d3 * d4 < 0) count++;
+        if (d1 * d2 < 0 && d3 * d4 < 0 && ++count >= limit) return count;
       }
       return count;
     }
 
-    // Ring search for labels the relaxation could not free, nearest ring first.
-    // Each ring starts from the side the label already sits on, and prefers a
-    // free spot whose leader line crosses no other.
+    // Where label i lands on one axis once kept inside its own area and the
+    // plot, the plot winning as in clampToBounds.
+    function insideX(i, x) {
+      var own = labels[i].bounds;
+      if (own) x = clampAxis(x, own.x0 + hw[i], own.x1 - hw[i]);
+      return clampAxis(x, bounds.x0 + hw[i], bounds.x1 - hw[i]);
+    }
+
+    function insideY(i, y) {
+      var own = labels[i].bounds;
+      if (own) y = clampAxis(y, own.y0 + hh[i], own.y1 - hh[i]);
+      return clampAxis(y, bounds.y0 + hh[i], bounds.y1 - hh[i]);
+    }
+
+    function clampAxis(value, low, high) {
+      return low > high ? (low + high) / 2 : Math.min(high, Math.max(low, value));
+    }
+
+    // How far the box of label i would sit from its anchor at (x, y): the
+    // length of its leader line.
+    function gapAt(i, x, y) {
+      var gx = Math.max(Math.abs(x - tx[i]) - hw[i], 0);
+      var gy = Math.max(Math.abs(y - ty[i]) - hh[i], 0);
+      return Math.sqrt(gx * gx + gy * gy);
+    }
+
+    // Ring search for labels the relaxation could not free. Rings are spaced
+    // by the label's height whatever its width, so a long label is tried as
+    // close to its point as a short one. Each free spot costs its leader
+    // length plus CROSSING_COST per leader it crosses; the search stops once
+    // no spot on the next ring could cost less than the best found. Each ring
+    // starts from the side the label already sits on.
     function rescue(i) {
-      var stepX = hw[i] * 0.75 + 4;
-      var stepY = hh[i] * 1.25 + 4;
+      var reach = RING_COUNT * Math.max(hw[i] * 0.75 + 4, hh[i] * 1.25 + 4);
+      // At least RING_LIMIT rings' worth of spacing, so a long label that
+      // finds no room does not search many more spots than a short one.
+      var step = Math.max(hh[i] * 1.25 + 4, reach / RING_LIMIT);
+      var rings = Math.ceil(reach / step);
+      var lastX = NaN, lastY = NaN;
       var start = Math.atan2(py[i] - ty[i], px[i] - tx[i]);
-      // Rings are searched outwards. Once one has a free spot, up to
-      // RESCUE_EXTRA_RINGS further rings are tried for a spot whose leader
-      // crosses nothing; failing that, the free spot with fewest crossings wins.
-      var bestX = 0, bestY = 0, bestCross = Infinity, lastRing = RING_COUNT;
+      var bestX = 0, bestY = 0, bestCost = Infinity;
       // Failing a spot clear of everything, the nearest one that covers only
       // lines, which beats covering a label, a marker or a box.
       var hard = avoid[i] & ~KIND_LINE;
       var softX = 0, softY = 0, soft = false;
-      for (var ring = 1; ring <= lastRing; ring++) {
+      for (var ring = 1; ring <= rings; ring++) {
+        var reachX = hw[i] + ring * step;
+        var reachY = hh[i] + ring * step;
+        // Gaps only grow ring by ring, so once this ring's shortest is no
+        // better than the best spot, no later ring can be either.
+        var nearest = Infinity;
         for (var t = 0; t < RING_ANGLES; t++) {
           // 0, +1, -1, +2, -2, ... steps away from the starting angle.
-          var step = (t + 1) >> 1;
-          var theta = start + (t & 1 ? step : -step) * (2 * Math.PI / RING_ANGLES);
-          var x = tx[i] + (moveX[i] ? Math.cos(theta) * (hw[i] + ring * stepX) : 0);
-          var y = ty[i] + (moveY[i] ? Math.sin(theta) * (hh[i] + ring * stepY) : 0);
+          var turn = (t + 1) >> 1;
+          var theta = start + (t & 1 ? turn : -turn) * (2 * Math.PI / RING_ANGLES);
+          // A spot past the edge of the plot is moved back inside, as the
+          // relaxation would, so labels next to an axis keep half of each
+          // ring rather than none of it.
+          var x = insideX(i, tx[i] + (moveX[i] ? Math.cos(theta) * reachX : 0));
+          var y = insideY(i, ty[i] + (moveY[i] ? Math.sin(theta) * reachY : 0));
+          var gap = gapAt(i, x, y);
+          if (gap < nearest) nearest = gap;
+          // Spots moved inside at an edge often repeat the one just tried.
+          if (gap >= bestCost || (x === lastX && y === lastY)) continue;
+          lastX = x;
+          lastY = y;
           if (!fitsAt(i, x, y, -1)) {
             if (!soft && hard !== avoid[i] && fitsAt(i, x, y, -1, hard)) {
               soft = true;
@@ -661,18 +771,19 @@
             }
             continue;
           }
-          if (bestCross === Infinity) lastRing = Math.min(RING_COUNT, ring + RESCUE_EXTRA_RINGS);
-          var crossings = crossingsAt(i, x, y);
-          if (crossings < bestCross) {
-            bestCross = crossings;
+          // Counting stops at the first crossing that would make this spot
+          // no better than the best one.
+          var limit = bestCost === Infinity ? Infinity : Math.ceil((bestCost - gap) / CROSSING_COST);
+          var cost = gap + CROSSING_COST * crossingsAt(i, x, y, limit);
+          if (cost < bestCost) {
+            bestCost = cost;
             bestX = x;
             bestY = y;
-            if (crossings === 0) break;
           }
         }
-        if (bestCross === 0) break;
+        if (nearest >= bestCost) break;
       }
-      if (bestCross < Infinity) {
+      if (bestCost < Infinity) {
         px[i] = bestX;
         py[i] = bestY;
         placed.move(i);
@@ -787,6 +898,39 @@
         });
         if (!swapped || outOfTime()) break;
       }
+    }
+
+    // Snap to a side. Once every label has its place, each one, in priority
+    // order, moves to the first free spot beside its point, so labels with
+    // room read as a tidy layout and their leaders only get shorter. Placed
+    // after the solve, it cannot fence crowded labels in. A warm-started label
+    // already beside its point keeps its side, so labels do not jump on zoom.
+    for (var s1 = 0; s1 < order.length; s1++) {
+      var i2 = order[s1];
+      if (!kept[i2] || labels[i2].sides === false || isNudged(labels[i2])) continue;
+      if (outOfTime()) break;
+      var spots = sideSpots(i2);
+      var warm = Number.isFinite(labels[i2].startDx);
+      if (warm && isBeside(i2, spots)) continue;
+      for (var k3 = 0; k3 < spots.length; k3 += 2) {
+        var sx2 = spots[k3], sy2 = spots[k3 + 1];
+        if (px[i2] === sx2 && py[i2] === sy2) break;
+        if (!fitsAt(i2, sx2, sy2, -1)) continue;
+        // A snap must not make a neighbour's leader cross this one's; like the
+        // untangling, this is only affordable for a few hundred labels.
+        if (m <= UNTANGLE_LIMIT && crossingsAt(i2, sx2, sy2) > crossingsAt(i2, px[i2], py[i2])) continue;
+        px[i2] = sx2;
+        py[i2] = sy2;
+        placed.move(i2);
+        break;
+      }
+    }
+
+    function isBeside(i, spots) {
+      for (var k = 0; k < spots.length; k += 2) {
+        if (Math.abs(px[i] - spots[k]) < 0.5 && Math.abs(py[i] - spots[k + 1]) < 0.5) return true;
+      }
+      return false;
     }
 
     var colliding = new Uint8Array(n);
