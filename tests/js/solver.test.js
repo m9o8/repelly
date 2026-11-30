@@ -496,3 +496,59 @@ test('long labels beside an edge are rescued close to their points', () => {
   const mean = longest.reduce((a, b) => a + b, 0) / longest.length;
   assert.ok(mean < 110, `mean longest leader ${mean.toFixed(0)} px`);
 });
+
+// Side-first placement
+
+const AWAY = 3 + 2 + 2; // radius + pointPadding + 2, as label() sets them
+
+test('an isolated label sits right beside its point, east first', () => {
+  const labels = [label(400, 300)];
+  const result = solve({ labels, bounds: BOUNDS, options: NO_LIMITS });
+  assert.strictEqual(result.x[0], 400 + 25 + AWAY);
+  assert.strictEqual(result.y[0], 300);
+  // One relaxation sweep finds nothing to do, and one polishing sweep agrees.
+  assert.ok(result.sweeps <= 2, `took ${result.sweeps} sweeps`);
+});
+
+test('a label tries north when east is taken', () => {
+  const obstacles = { x: [440], y: [300], r: [6] };
+  const result = solve({ labels: [label(400, 300)], bounds: BOUNDS, obstacles, options: NO_LIMITS });
+  assert.strictEqual(result.x[0], 400);
+  assert.strictEqual(result.y[0], 300 - 8 - AWAY);
+});
+
+test('labels limited to one axis only try sides along it', () => {
+  const up = solve({ labels: [label(400, 300, { direction: 'y' })], bounds: BOUNDS, options: NO_LIMITS });
+  assert.deepStrictEqual([up.x[0], up.y[0]], [400, 300 - 8 - AWAY]);
+  const across = solve({ labels: [label(400, 300, { direction: 'x' })], bounds: BOUNDS, options: NO_LIMITS });
+  assert.deepStrictEqual([across.x[0], across.y[0]], [400 + 25 + AWAY, 300]);
+});
+
+test('the higher-priority label gets the first side', () => {
+  // Two points 40 px apart: both would like the spot between them.
+  const labels = [label(400, 300, { priority: 1 }), label(440, 300, { priority: 5 })];
+  const result = solve({ labels, bounds: BOUNDS, options: NO_LIMITS });
+  assert.strictEqual(result.x[1], 440 + 25 + AWAY);
+  assert.strictEqual(result.y[1], 300);
+  assert.strictEqual(overlappingPairs(labels, result), 0);
+});
+
+test('a warm-started label keeps its side when it is still free', () => {
+  const labels = [label(400, 300, { startDx: -(25 + AWAY), startDy: 0 })];
+  const result = solve({ labels, bounds: BOUNDS, options: NO_LIMITS });
+  assert.deepStrictEqual([result.x[0], result.y[0]], [400 - 25 - AWAY, 300]);
+});
+
+test('a nudged label takes its target', () => {
+  const labels = [label(400, 300, { nudgeX: 60, nudgeY: -20 })];
+  const result = solve({ labels, bounds: BOUNDS, options: NO_LIMITS });
+  assert.deepStrictEqual([result.x[0], result.y[0]], [460, 280]);
+});
+
+test('labels in a crowd are left to the relaxation', () => {
+  const crowd = (sides) => cluster(12, 400, 300, 6).map((l) => ({ ...l, sides }));
+  const tidy = solve({ labels: crowd(true), bounds: BOUNDS, options: NO_LIMITS });
+  const free = solve({ labels: crowd(false), bounds: BOUNDS, options: NO_LIMITS });
+  assert.deepStrictEqual(Array.from(tidy.x), Array.from(free.x));
+  assert.deepStrictEqual(Array.from(tidy.y), Array.from(free.y));
+});

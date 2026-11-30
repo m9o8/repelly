@@ -17,7 +17,8 @@ readable as you zoom, and leaves the rest of your chart alone.
 ## Why repelly
 
 Plotly places text labels where you put them, so in a crowded chart they pile up.
-repelly moves each label to a free spot nearby and draws a leader line back to its point:
+repelly puts each label right beside its point where there is room, and moves the rest
+to a free spot nearby with a leader line back to their point:
 
 ![Plotly's own text labels overlap; repelly's labels do not](https://raw.githubusercontent.com/m9o8/repelly/main/docs/images/before-after.png)
 
@@ -136,6 +137,15 @@ from repelly import add_label_repel
 
 fig = add_label_repel(fig, "x", "y", "gene", data=df, label={"bgcolor": "lightyellow"})
 ```
+
+### Placement
+
+Where a point has room, its label sits right beside it, trying east, north, west and
+south, then the diagonals, in order of `priority`. Labels in a crowd, and those with no
+room beside their point, are repelled to a free spot nearby with a leader line; once
+every label has its place, any that now has room beside its point moves there. This
+keeps sparse areas tidy and makes them quick to solve. Pass `prefer_sides=False` to
+repel every label instead, for the free-form look of ggrepel.
 
 ### Avoiding lines and layout
 
@@ -359,6 +369,7 @@ plain figures and `plotly.io`:
 | `initial_max_time_ms` | `250` | Time limit when labels are first placed; the solver stops sooner if it finishes |
 | `seed` | `42` | Makes placement reproducible |
 | `min_segment_length` | `6` | Hide the connector below this distance in pixels |
+| `prefer_sides` | `True` | Place labels right beside their point where there is room (east, north, west, south, then diagonally) before repelling; `False` repels every label, as ggrepel does |
 | `avoid_points` | `True` | Keep labels off every marker in the subplot |
 | `avoid_lines` | `True` | Keep labels off the lines of line traces; a label with no room left covers a line rather than another label |
 | `avoid_layout` | `True` | Keep labels off your own annotations, shape outlines such as threshold lines, and a legend inside the plot; filled bands without an outline may be covered |

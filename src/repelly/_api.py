@@ -104,6 +104,7 @@ def add_text_repel(
     max_labels: int | None = None,
     seed: int = 42,
     min_segment_length: float = 6.0,
+    prefer_sides: bool = True,
     avoid_points: bool = True,
     avoid_lines: bool = True,
     avoid_layout: bool = True,
@@ -218,6 +219,12 @@ def add_text_repel(
         subplot use the seed of the first call.
     min_segment_length:
         Hide the connector when the label is closer than this many pixels.
+    prefer_sides:
+        Place each label right beside its point where there is room, trying
+        east, north, west and south, then the diagonals. Labels in a crowd,
+        and those with no room beside their point, are repelled as usual,
+        then moved beside their point if the solve left room there. ``False`` repels every label, for the free-form
+        look of ggrepel.
     avoid_points:
         Keep labels off every marker in the subplot, labelled or not.
     avoid_lines:
@@ -285,6 +292,7 @@ def add_label_repel(
     max_labels: int | None = None,
     seed: int = 42,
     min_segment_length: float = 6.0,
+    prefer_sides: bool = True,
     avoid_points: bool = True,
     avoid_lines: bool = True,
     avoid_layout: bool = True,
@@ -321,6 +329,7 @@ _SOLVER_OPTIONS = (
     "max_labels",
     "seed",
     "min_segment_length",
+    "prefer_sides",
     "avoid_points",
     "avoid_lines",
     "avoid_layout",
@@ -566,7 +575,13 @@ def _validate_solver(solver: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("max_iter must be a positive integer")
     if not isinstance(solver["seed"], numbers.Integral):
         raise ValueError("seed must be an integer")
-    for name in ("avoid_points", "avoid_lines", "avoid_layout", "drop_unresolved"):
+    for name in (
+        "prefer_sides",
+        "avoid_points",
+        "avoid_lines",
+        "avoid_layout",
+        "drop_unresolved",
+    ):
         if not isinstance(solver[name], bool):
             raise TypeError(f"{name} must be True or False")
     for name, minimum in (("max_overlaps", 0), ("max_labels", 1)):

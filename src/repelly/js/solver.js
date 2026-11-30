@@ -31,6 +31,13 @@
   // A leader line crossing another costs as much as this many extra pixels
   // of leader, so a nearby spot with one crossing beats a distant clear one.
   var CROSSING_COST = 48;
+  // Side-first placement: the spots beside a point a label tries, in order,
+  // as unit steps east, north, west, south, then the diagonals (y grows
+  // downwards), and how many neighbouring points leave a label to the
+  // relaxation instead, which keeps leaders in a crowd from crossing.
+  var SIDES = [[1, 0], [0, -1], [-1, 0], [0, 1], [1, -1], [-1, -1], [1, 1], [-1, 1]];
+  var CROWD_LIMIT = 2;
+  var CROWD_MARGIN = 8;
   var UNTANGLE_LIMIT = 400;
   var UNTANGLE_EVERY = 5;
   var UNTANGLE_UNTIL = 0.7;
@@ -360,6 +367,58 @@
         py[i0] = ty[i0] + (moveY[i0] ? Math.sin(angle) * (hh[i0] + reach) : 0);
       }
       clampToBounds(i0);
+    }
+
+    // Side-first placement. In priority order, a label takes the first free
+    // spot right beside its point from SIDES; a nudged label tries only its
+    // target, and a warm-started one tries its previous spot before the
+    // sides. Labels that find a spot read as a tidy layout and usually need no
+    // relaxation at all; the rest are left where they were seeded.
+    if (m) {
+      var anchors = new BoxGrid(tx, ty, hw, hh, active);
+      for (var a1 = 0; a1 < m; a1++) anchors.add(active[a1]);
+      var beside = new BoxGrid(px, py, hw, hh, active);
+      for (var o1 = 0; o1 < order.length; o1++) {
+        // Huge label sets would spend the time budget here; checking the clock
+        // every 256 labels leaves the rest to the relaxation once it is spent.
+        if ((o1 & 255) === 255 && outOfTime()) break;
+        var i1 = order[o1];
+        if (kept[i1] && labels[i1].sides !== false) placeBeside(i1, anchors, beside);
+      }
+    }
+
+    // The spots right beside label i's point, as flat [x, y, x, y, ...], in
+    // SIDES order and limited to the axes the label may move along.
+    function sideSpots(i) {
+      var spots = [];
+      var away = (labels[i].radius || 0) + (labels[i].pointPadding || 0) + 2;
+      for (var k = 0; k < SIDES.length; k++) {
+        var sx = SIDES[k][0], sy = SIDES[k][1];
+        if ((sx && !moveX[i]) || (sy && !moveY[i])) continue;
+        var reach = sx && sy ? away * Math.SQRT1_2 : away;
+        spots.push(insideX(i, tx[i] + sx * (hw[i] + reach)), insideY(i, ty[i] + sy * (hh[i] + reach)));
+      }
+      return spots;
+    }
+
+    function placeBeside(i, anchors, beside) {
+      var label = labels[i];
+      // Labels whose boxes would come within CROWD_MARGIN of this one's, were
+      // each centred on its own point: more than CROWD_LIMIT marks a crowd.
+      if (anchors.count(tx[i], ty[i], hw[i] + CROWD_MARGIN, hh[i] + CROWD_MARGIN, i, -1, CROWD_LIMIT) > CROWD_LIMIT) return;
+      var tries = [];
+      if (Number.isFinite(label.startDx) && Number.isFinite(label.startDy)) tries.push(px[i], py[i]);
+      if (isNudged(label)) tries.push(tx[i], ty[i]);
+      else tries = tries.concat(sideSpots(i));
+      for (var t = 0; t < tries.length; t += 2) {
+        var x = insideX(i, tries[t]);
+        var y = insideY(i, tries[t + 1]);
+        if (beside.count(x, y, hw[i], hh[i], i, -1, 0) > 0 || touchesPoint(i, x, y)) continue;
+        px[i] = x;
+        py[i] = y;
+        beside.add(i);
+        return;
+      }
     }
 
     function pushApart(i, j) {
@@ -839,6 +898,39 @@
         });
         if (!swapped || outOfTime()) break;
       }
+    }
+
+    // Snap to a side. Once every label has its place, each one, in priority
+    // order, moves to the first free spot beside its point, so labels with
+    // room read as a tidy layout and their leaders only get shorter. Placed
+    // after the solve, it cannot fence crowded labels in. A warm-started label
+    // already beside its point keeps its side, so labels do not jump on zoom.
+    for (var s1 = 0; s1 < order.length; s1++) {
+      var i2 = order[s1];
+      if (!kept[i2] || labels[i2].sides === false || isNudged(labels[i2])) continue;
+      if (outOfTime()) break;
+      var spots = sideSpots(i2);
+      var warm = Number.isFinite(labels[i2].startDx);
+      if (warm && isBeside(i2, spots)) continue;
+      for (var k3 = 0; k3 < spots.length; k3 += 2) {
+        var sx2 = spots[k3], sy2 = spots[k3 + 1];
+        if (px[i2] === sx2 && py[i2] === sy2) break;
+        if (!fitsAt(i2, sx2, sy2, -1)) continue;
+        // A snap must not make a neighbour's leader cross this one's; like the
+        // untangling, this is only affordable for a few hundred labels.
+        if (m <= UNTANGLE_LIMIT && crossingsAt(i2, sx2, sy2) > crossingsAt(i2, px[i2], py[i2])) continue;
+        px[i2] = sx2;
+        py[i2] = sy2;
+        placed.move(i2);
+        break;
+      }
+    }
+
+    function isBeside(i, spots) {
+      for (var k = 0; k < spots.length; k += 2) {
+        if (Math.abs(px[i] - spots[k]) < 0.5 && Math.abs(py[i] - spots[k + 1]) < 0.5) return true;
+      }
+      return false;
     }
 
     var colliding = new Uint8Array(n);
