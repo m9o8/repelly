@@ -377,3 +377,83 @@ test('rescued labels prefer spots whose leader lines cross nothing', () => {
   }
   assert.ok(crossings <= 10, `found ${crossings} crossings`);
 });
+
+// A horizontal line of samples, as the runtime makes for a line trace.
+function lineSamples(y, x0, x1, kind) {
+  const obstacles = { x: [], y: [], r: [], kind: [] };
+  for (let x = x0; x <= x1; x += 6) {
+    obstacles.x.push(x);
+    obstacles.y.push(y);
+    obstacles.r.push(1.5);
+    obstacles.kind.push(kind);
+  }
+  return obstacles;
+}
+
+function coversLine(label, x, y, lineY) {
+  return Math.abs(y - lineY) < label.height / 2 + 1.5;
+}
+
+test('labels keep off line samples', () => {
+  const labels = [label(400, 300), label(420, 300), label(380, 300)];
+  const result = solve({ labels, bounds: BOUNDS, obstacles: lineSamples(300, 0, 800, 2), options: NO_LIMITS });
+  for (let i = 0; i < labels.length; i++) {
+    assert.ok(!coversLine(labels[i], result.x[i], result.y[i], 300), `label ${i} sits on the line`);
+    assert.strictEqual(result.overlapsPoint[i], 0);
+  }
+});
+
+test('a label ignores obstacle kinds it does not avoid', () => {
+  const obstacles = lineSamples(300, 0, 800, 2);
+  const avoidsPointsOnly = [label(400, 300, { avoid: 1 })];
+  const result = solve({ labels: avoidsPointsOnly, bounds: BOUNDS, obstacles, options: NO_LIMITS });
+  assert.strictEqual(result.overlapsPoint[0], 0);
+  // Pulled to its own point, which the line passes through.
+  assert.ok(coversLine(avoidsPointsOnly[0], result.x[0], result.y[0], 300));
+});
+
+test('obstacles without kinds count as points', () => {
+  const obstacles = lineSamples(300, 0, 800, 1);
+  delete obstacles.kind;
+  const result = solve({ labels: [label(400, 300, { avoid: 1 })], bounds: BOUNDS, obstacles, options: NO_LIMITS });
+  assert.ok(!coversLine(label(0, 0), result.x[0], result.y[0], 300));
+});
+
+test('labels are pushed out of boxes', () => {
+  const rects = { x0: [300], y0: [250], x1: [500], y1: [350] };
+  const labels = [label(400, 300), label(410, 290), label(390, 310)];
+  const result = solve({ labels, bounds: BOUNDS, rects, options: NO_LIMITS });
+  for (let i = 0; i < labels.length; i++) {
+    const insideX = Math.abs(result.x[i] - 400) < 100 + labels[i].width / 2;
+    const insideY = Math.abs(result.y[i] - 300) < 50 + labels[i].height / 2;
+    assert.ok(!(insideX && insideY), `label ${i} overlaps the box`);
+  }
+  assert.strictEqual(overlappingPairs(labels, result), 0);
+});
+
+test('boxes are ignored by labels that do not avoid layout', () => {
+  const rects = { x0: [300], y0: [250], x1: [500], y1: [350] };
+  const result = solve({ labels: [label(400, 300, { avoid: 3 })], bounds: BOUNDS, rects, options: NO_LIMITS });
+  assert.ok(Math.abs(result.x[0] - 400) < 60 && Math.abs(result.y[0] - 300) < 30);
+});
+
+test('a label with no room outside a box is reported as covering it', () => {
+  // The box fills the plot, so the label cannot leave it.
+  const rects = { x0: [-10], y0: [-10], x1: [810], y1: [610] };
+  const result = solve({ labels: [label(400, 300)], bounds: BOUNDS, rects, options: NO_LIMITS });
+  assert.strictEqual(result.overlapsPoint[0], 1);
+  assert.strictEqual(result.overlapsLabel[0], 0);
+});
+
+test('a label that can only cover a line covers it rather than a label', () => {
+  // A line across a plot just one label tall: no spot is clear of it.
+  const bounds = { x0: 0, y0: 290, x1: 800, y1: 310 };
+  const labels = [label(400, 300), label(400, 300), label(400, 300)];
+  const result = solve({ labels, bounds, obstacles: lineSamples(300, 0, 800, 2), options: NO_LIMITS });
+  assert.strictEqual(overlappingPairs(labels, result), 0);
+  for (let i = 0; i < labels.length; i++) {
+    assert.strictEqual(result.overlapsLabel[i], 0);
+    assert.strictEqual(result.overlapsPoint[i], 0, 'a line is not reported as a point');
+    assert.strictEqual(result.overlapsLine[i], 1);
+  }
+});

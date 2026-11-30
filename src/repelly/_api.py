@@ -20,14 +20,42 @@ from typing import Any
 import plotly.graph_objects as go
 
 from repelly._figure import RepelFigure, as_repel_figure
+from repelly._output import META_KEY
+from repelly._renderers import install as _install_renderers
+from repelly._types import (
+    Alignment,
+    Column,
+    Direction,
+    Event,
+    FigureLike,
+    IntoDataFrame,
+    Limits,
+    Selector,
+    TraceFunction,
+)
 
-META_KEY = "repelly"
 SCHEMA_VERSION = 1
 EVENTS = ("render", "zoom", "resize", "frame")
 SUPPORTED_TRACES = ("scatter", "scattergl")
 DIRECTIONS = ("both", "x", "y")
 ALIGNMENTS = ("left", "center", "right")
 TRACE_COLOR = "trace"
+NAME_PREFIX = "repelly-"
+# Parameters that take one value per label, and so may name a column of data.
+_COLUMN_PARAMETERS = (
+    "x",
+    "y",
+    "text",
+    "frame",
+    "priority",
+    "visible",
+    "direction",
+    "color",
+    "nudge_x",
+    "nudge_y",
+    "hovertext",
+    "ids",
+)
 
 _DEFAULT_SEGMENT = {"color": "rgba(90,90,90,0.7)", "width": 1}
 _DEFAULT_LABEL = {
@@ -39,30 +67,36 @@ _DEFAULT_LABEL = {
 
 
 def add_text_repel(
-    fig: go.Figure,
-    x: Any = None,
-    y: Any = None,
-    text: Any = None,
+    fig: FigureLike,
+    x: Column | None = None,
+    y: Column | None = None,
+    text: Column | TraceFunction | None = None,
     *,
+    data: IntoDataFrame | None = None,
+    name: str | None = None,
     row: int | None = None,
     col: int | None = None,
     secondary_y: bool | None = None,
     xref: str | None = None,
     yref: str | None = None,
-    selector: Any = None,
-    frame: Any = None,
-    priority: Any = None,
-    visible: Any = None,
+    selector: Selector = None,
+    frame: Column | None = None,
+    priority: Column | TraceFunction | None = None,
+    visible: Column | TraceFunction | None = None,
     force: float = 1.0,
     force_pull: float = 1.0,
     box_padding: float = 2.0,
     point_padding: float = 2.0,
-    direction: Any = "both",
-    color: Any = None,
-    nudge_x: Any = 0.0,
-    nudge_y: Any = 0.0,
-    xlim: Any = None,
-    ylim: Any = None,
+    direction: Direction | Column | TraceFunction = "both",
+    color: str | Column | TraceFunction | None = None,
+    nudge_x: float | Column | TraceFunction = 0.0,
+    nudge_y: float | Column | TraceFunction = 0.0,
+    xlim: Limits = None,
+    ylim: Limits = None,
+    hovertext: Column | TraceFunction | None = None,
+    hoverlabel: Mapping[str, Any] | None = None,
+    clickable: bool = False,
+    ids: Column | TraceFunction | None = None,
     max_iter: int = 400,
     max_time_ms: float = 40.0,
     initial_max_time_ms: float = 250.0,
@@ -71,22 +105,24 @@ def add_text_repel(
     seed: int = 42,
     min_segment_length: float = 6.0,
     avoid_points: bool = True,
+    avoid_lines: bool = True,
+    avoid_layout: bool = True,
     drop_unresolved: bool = False,
     font: Mapping[str, Any] | None = None,
     segment: Mapping[str, Any] | None = None,
-    align: str = "center",
-    on: str | Iterable[str] | None = None,
+    align: Alignment = "center",
+    on: Event | Iterable[Event] | None = None,
 ) -> RepelFigure:
     """Return a copy of ``fig`` with repelling text labels added.
 
     Labels are positioned in the browser and re-solved as the viewport changes.
-    The returned figure must be kept: its ``show``, ``to_html``, ``write_html``,
-    ``to_image`` and ``write_image`` methods carry the label behaviour.
+    The returned figure must be kept: the labels are stored in it.
 
     Coordinates come from one of two places:
 
-    * Explicit: pass ``x``, ``y`` and ``text``. Use ``row``/``col`` or
-      ``xref``/``yref`` to target a subplot.
+    * Explicit: pass ``x``, ``y`` and ``text``, as values or, with ``data``, as
+      column names. Use ``row``/``col`` or ``xref``/``yref`` to target a
+      subplot.
     * From traces: omit ``x`` and ``y`` to label the points of existing scatter
       traces, which is what you want for ``plotly.express`` facets and
       animations. Labels hide along with their trace. ``text`` then defaults to
@@ -96,11 +132,24 @@ def add_text_repel(
     Parameters
     ----------
     fig:
-        The figure to label. It is not modified.
+        The figure to label, or a figure dict such as a Dash callback receives.
+        It is not modified.
     x, y:
         Label anchors in data coordinates.
     text:
         Label strings. Empty or missing entries get no label.
+    data:
+        A data frame, such as pandas, polars or pyarrow, whose column names may
+        then be passed for ``x``, ``y``, ``text`` and the other parameters that
+        take one value per label. ``direction`` and ``color`` read a column only
+        when the string is not one of their own values: ``"x"`` is a direction
+        and ``"red"`` a colour unless ``data`` has a column of that name, in
+        which case ``color`` reads the column and ``direction`` does not.
+    name:
+        Name of this set of labels. Adding labels under a name that is already
+        in the figure replaces those labels, which suits Dash callbacks that
+        update one set; :func:`remove_repel` removes them by name. Names cannot
+        consist of digits only.
     row, col, secondary_y, xref, yref:
         Target subplot. Defaults to the primary ``x``/``y`` axes.
     selector:
@@ -137,6 +186,21 @@ def add_text_repel(
     xlim, ylim:
         ``(low, high)`` data values the label must stay within, on top of the
         plot area. Use ``None`` for a side with no limit.
+    hovertext:
+        Text shown when the pointer is over a label, one per label; empty
+        entries show none. A sequence, or in from-traces mode a function of the
+        trace. Like label text, it may contain Plotly's HTML-like tags.
+    hoverlabel:
+        Style of that hover text: Plotly's annotation ``hoverlabel``, such as
+        ``{"bgcolor": "white", "font": {"size": 12}}``.
+    clickable:
+        Make labels respond to clicks. Plotly then fires
+        ``plotly_clickannotation``, which Dash reports as the graph's
+        ``clickAnnotationData``; :func:`clicked_label` turns that into the
+        clicked label.
+    ids:
+        A value per label that :func:`clicked_label` reports, such as a row
+        key. A sequence, or in from-traces mode a function of the trace.
     max_iter, max_time_ms:
         Iteration and time limits for one solve, in milliseconds for the time.
         Calls sharing a subplot are solved together, using the largest limits
@@ -156,6 +220,13 @@ def add_text_repel(
         Hide the connector when the label is closer than this many pixels.
     avoid_points:
         Keep labels off every marker in the subplot, labelled or not.
+    avoid_lines:
+        Keep labels off the lines of line traces in the subplot, including the
+        line through a label's own point.
+    avoid_layout:
+        Keep labels off the figure's own annotations, the outlines of its
+        shapes, such as threshold lines, and a legend inside the plot. Filled
+        shapes without an outline, such as shaded bands, may be covered.
     drop_unresolved:
         Hide labels that still overlap another label after solving.
     font:
@@ -176,31 +247,37 @@ def add_text_repel(
 
 
 def add_label_repel(
-    fig: go.Figure,
-    x: Any = None,
-    y: Any = None,
-    text: Any = None,
+    fig: FigureLike,
+    x: Column | None = None,
+    y: Column | None = None,
+    text: Column | TraceFunction | None = None,
     *,
     label: Mapping[str, Any] | None = None,
+    data: IntoDataFrame | None = None,
+    name: str | None = None,
     row: int | None = None,
     col: int | None = None,
     secondary_y: bool | None = None,
     xref: str | None = None,
     yref: str | None = None,
-    selector: Any = None,
-    frame: Any = None,
-    priority: Any = None,
-    visible: Any = None,
+    selector: Selector = None,
+    frame: Column | None = None,
+    priority: Column | TraceFunction | None = None,
+    visible: Column | TraceFunction | None = None,
     force: float = 1.0,
     force_pull: float = 1.0,
     box_padding: float = 2.0,
     point_padding: float = 2.0,
-    direction: Any = "both",
-    color: Any = None,
-    nudge_x: Any = 0.0,
-    nudge_y: Any = 0.0,
-    xlim: Any = None,
-    ylim: Any = None,
+    direction: Direction | Column | TraceFunction = "both",
+    color: str | Column | TraceFunction | None = None,
+    nudge_x: float | Column | TraceFunction = 0.0,
+    nudge_y: float | Column | TraceFunction = 0.0,
+    xlim: Limits = None,
+    ylim: Limits = None,
+    hovertext: Column | TraceFunction | None = None,
+    hoverlabel: Mapping[str, Any] | None = None,
+    clickable: bool = False,
+    ids: Column | TraceFunction | None = None,
     max_iter: int = 400,
     max_time_ms: float = 40.0,
     initial_max_time_ms: float = 250.0,
@@ -209,11 +286,13 @@ def add_label_repel(
     seed: int = 42,
     min_segment_length: float = 6.0,
     avoid_points: bool = True,
+    avoid_lines: bool = True,
+    avoid_layout: bool = True,
     drop_unresolved: bool = False,
     font: Mapping[str, Any] | None = None,
     segment: Mapping[str, Any] | None = None,
-    align: str = "center",
-    on: str | Iterable[str] | None = None,
+    align: Alignment = "center",
+    on: Event | Iterable[Event] | None = None,
 ) -> RepelFigure:
     """Like :func:`add_text_repel`, with labels drawn on a filled box.
 
@@ -243,16 +322,20 @@ _SOLVER_OPTIONS = (
     "seed",
     "min_segment_length",
     "avoid_points",
+    "avoid_lines",
+    "avoid_layout",
     "drop_unresolved",
 )
 
 
 def _add_layer(
-    fig: go.Figure,
+    fig: FigureLike,
     x: Any,
     y: Any,
     text: Any,
     *,
+    data: Any,
+    name: str | None,
     label: Mapping[str, Any] | None,
     row: int | None,
     col: int | None,
@@ -269,6 +352,10 @@ def _add_layer(
     nudge_y: Any,
     xlim: Any,
     ylim: Any,
+    hovertext: Any,
+    hoverlabel: Mapping[str, Any] | None,
+    clickable: bool,
+    ids: Any,
     font: Mapping[str, Any] | None,
     segment: Mapping[str, Any] | None,
     align: str,
@@ -276,22 +363,50 @@ def _add_layer(
     **solver: Any,
 ) -> RepelFigure:
     """Shared body of the public functions, which pass every parameter."""
-    if not isinstance(fig, go.Figure):
-        raise TypeError(f"fig must be a plotly Figure, got {type(fig).__name__}")
+    result = _as_repel_copy(fig)
     if (x is None) != (y is None):
         raise ValueError("pass both x and y, or neither to label existing traces")
 
+    name = _validate_name(name)
     events = None if on is None else _validate_events(on)
     if align not in ALIGNMENTS:
         raise ValueError(f"align must be 'left', 'center' or 'right', got {align!r}")
+    if not isinstance(clickable, bool):
+        raise TypeError("clickable must be True or False")
+    if hoverlabel is not None and not isinstance(hoverlabel, Mapping):
+        raise TypeError("hoverlabel must be a dict of Plotly hoverlabel properties")
     solver = _validate_solver(solver)
     limits = {
         "xlim": _validate_limit(xlim, "xlim"),
         "ylim": _validate_limit(ylim, "ylim"),
     }
-    nudges = {"nudge_x": nudge_x, "nudge_y": nudge_y}
-    result = as_repel_figure(fig, copy=True)
 
+    per_label = {
+        "x": x,
+        "y": y,
+        "text": text,
+        "frame": frame,
+        "priority": priority,
+        "visible": visible,
+        "direction": direction,
+        "color": color,
+        "nudge_x": nudge_x,
+        "nudge_y": nudge_y,
+        "hovertext": hovertext,
+        "ids": ids,
+    }
+    if data is not None:
+        if x is None:
+            raise ValueError(
+                "data needs x and y, as column names or values; to label "
+                "existing traces, omit data"
+            )
+        per_label = _read_columns(data, per_label)
+    elif x is not None:
+        _reject_column_names(per_label)
+
+    nudges = {"nudge_x": per_label["nudge_x"], "nudge_y": per_label["nudge_y"]}
+    extras = {"hovertext": per_label["hovertext"], "ids": per_label["ids"]}
     if x is None:
         if frame is not None:
             raise ValueError("frame is read from fig.frames when labelling traces")
@@ -305,6 +420,7 @@ def _add_layer(
             direction,
             color,
             nudges,
+            extras,
             selector,
             row,
             col,
@@ -312,19 +428,114 @@ def _add_layer(
     else:
         if selector is not None:
             raise ValueError("selector only applies when x and y are omitted")
-        if text is None:
+        if per_label["text"] is None:
             raise ValueError("text is required when x and y are given")
         refs = _resolve_refs(result, row, col, secondary_y, xref, yref)
         columns = _columns_from_arrays(
-            x, y, text, refs, frame, priority, visible, direction, color, nudges
+            per_label["x"],
+            per_label["y"],
+            per_label["text"],
+            refs,
+            per_label["frame"],
+            per_label["priority"],
+            per_label["visible"],
+            per_label["direction"],
+            per_label["color"],
+            nudges,
+            extras,
         )
 
     layer = _build_layer(_drop_unlabelled(columns), label, font, segment, solver)
     if align != "center":
         layer["align"] = align
     layer.update({key: value for key, value in limits.items() if value is not None})
+    if hoverlabel:
+        layer["hoverlabel"] = dict(hoverlabel)
+    if clickable:
+        layer["clickable"] = True
+    else:
+        layer.pop("point", None)
+    if name is not None:
+        layer["name"] = name
     _store_layer(result, layer, events)
+    # Picks up renderers registered since the last call, so that showing the
+    # figure works with them too.
+    _install_renderers()
     return result
+
+
+def _as_repel_copy(fig: FigureLike) -> RepelFigure:
+    """Return a RepelFigure copy of a figure or figure dict."""
+    if isinstance(fig, go.Figure):
+        return as_repel_figure(fig, copy=True)
+    if isinstance(fig, Mapping):
+        return RepelFigure(dict(fig))
+    raise TypeError(f"fig must be a plotly Figure or dict, got {type(fig).__name__}")
+
+
+def _validate_name(name: Any) -> str | None:
+    if name is None:
+        return None
+    if not isinstance(name, str) or not name:
+        raise TypeError("name must be a non-empty string")
+    if name.isdigit():
+        raise ValueError(
+            "name cannot consist of digits only; those identify unnamed labels"
+        )
+    return name
+
+
+def _read_columns(data: Any, per_label: dict[str, Any]) -> dict[str, Any]:
+    """Replace column names in ``per_label`` with that column's values."""
+    import narwhals as nw
+
+    try:
+        frame = nw.from_native(data, eager_only=True)
+    except TypeError as error:
+        hint = (
+            "; call .collect() on a lazy frame first"
+            if hasattr(data, "collect")
+            else ""
+        )
+        raise TypeError(
+            f"data must be a data frame such as pandas, polars or pyarrow, "
+            f"got {type(data).__name__}{hint}"
+        ) from error
+    columns = list(frame.columns)
+    resolved = dict(per_label)
+    for parameter, spec in per_label.items():
+        if not isinstance(spec, str):
+            continue
+        if parameter == "direction" and spec in DIRECTIONS:
+            continue
+        if spec in columns:
+            resolved[parameter] = frame[spec].to_list()
+        elif parameter not in ("direction", "color"):
+            raise ValueError(
+                f"{parameter}={spec!r} is not a column of data; "
+                f"its columns are {columns}"
+            )
+    return resolved
+
+
+def _reject_column_names(per_label: dict[str, Any]) -> None:
+    """Explain a column name passed without ``data``."""
+    for parameter in ("x", "y", "text", "frame", "priority", "visible", "ids"):
+        if isinstance(per_label[parameter], str):
+            raise TypeError(
+                f"{parameter} is the string {per_label[parameter]!r}; pass data= "
+                "to use column names, or a sequence of values"
+            )
+    if isinstance(per_label["hovertext"], str):
+        raise TypeError(
+            "hovertext is a string; pass data= to use a column name, or one "
+            "value per label"
+        )
+    for parameter in ("nudge_x", "nudge_y"):
+        if isinstance(per_label[parameter], str):
+            raise TypeError(
+                f"{parameter} is a string; pass data= to use a column name, or a number"
+            )
 
 
 def _validate_events(on: str | Iterable[str]) -> list[str]:
@@ -355,6 +566,9 @@ def _validate_solver(solver: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("max_iter must be a positive integer")
     if not isinstance(solver["seed"], numbers.Integral):
         raise ValueError("seed must be an integer")
+    for name in ("avoid_points", "avoid_lines", "avoid_layout", "drop_unresolved"):
+        if not isinstance(solver[name], bool):
+            raise TypeError(f"{name} must be True or False")
     for name, minimum in (("max_overlaps", 0), ("max_labels", 1)):
         value = solver[name]
         if value is not None and (
@@ -419,7 +633,12 @@ def _to_list(values: Any, name: str) -> list[Any]:
         raise TypeError(f"{name} must be a sequence, got {type(values).__name__}")
     if _is_numpy_datetime(values):
         return list(_numpy_datetime_to_iso(values))
-    return list(values.tolist() if hasattr(values, "tolist") else values)
+    # numpy and pandas, then polars and narwhals, then pyarrow: each turns its
+    # values into Python objects, which iterating would not do for pyarrow.
+    for method in ("tolist", "to_list", "to_pylist"):
+        if callable(getattr(values, method, None)):
+            return list(getattr(values, method)())
+    return list(values)
 
 
 def _is_numpy_datetime(value: Any) -> bool:
@@ -516,6 +735,11 @@ def _color_value(value: Any) -> str | None:
     return native
 
 
+def _extra_value(name: str, value: Any) -> Any:
+    """Convert one ``hovertext`` or ``ids`` value."""
+    return _to_text(value) if name == "hovertext" else _to_native(value)
+
+
 def _columns_from_arrays(
     x: Any,
     y: Any,
@@ -527,6 +751,7 @@ def _columns_from_arrays(
     direction: Any,
     color: Any,
     nudges: dict[str, Any],
+    extras: dict[str, Any],
 ) -> dict[str, list[Any]]:
     xs = [_to_native(v) for v in _to_list(x, "x")]
     n = len(xs)
@@ -545,7 +770,13 @@ def _columns_from_arrays(
         "frame": [None] * n,
         "priority": [0.0] * n,
         "visible": [True] * n,
+        "point": list(range(n)),
     }
+    for name, spec in extras.items():
+        if spec is not None:
+            values = [_extra_value(name, v) for v in _to_list(spec, name)]
+            _check_length(values, name, n)
+            columns[name] = values
     if isinstance(direction, str):
         columns["direction"] = [_direction_value(direction)] * n
     else:
@@ -667,11 +898,13 @@ def _columns_from_traces(
     direction: Any,
     color: Any,
     nudges: dict[str, Any],
+    extras: dict[str, Any],
     selector: Any,
     row: int | None,
     col: int | None,
 ) -> dict[str, list[Any]]:
     for name, spec in (
+        *extras.items(),
         ("text", text),
         ("priority", priority),
         ("visible", visible),
@@ -712,7 +945,9 @@ def _columns_from_traces(
             "visible",
             "direction",
             "color",
+            "point",
             *nudges,
+            *(name for name, spec in extras.items() if spec is not None),
         )
     }
     for position, trace, frame_name in sources:
@@ -732,6 +967,13 @@ def _columns_from_traces(
         columns["yref"].extend([base.yaxis or "y"] * n)
         columns["trace"].extend([position] * n)
         columns["frame"].extend([frame_name] * n)
+        columns["point"].extend(range(n))
+        for name, spec in extras.items():
+            if spec is not None:
+                columns[name].extend(
+                    _extra_value(name, v)
+                    for v in _per_point(spec, trace, base, name, n, None)
+                )
         columns["priority"].extend(
             _priority_value(v)
             for v in _per_point(priority, trace, base, "priority", n, 0.0)
@@ -819,6 +1061,11 @@ def _build_layer(
     for name in ("nudge_x", "nudge_y"):
         if any(columns[name]):
             layer[name] = _compact(columns[name])
+    if any(columns.get("hovertext") or ()):
+        layer["hovertext"] = _compact(columns["hovertext"])
+    if "ids" in columns:
+        layer["ids"] = columns["ids"]
+    layer["point"] = columns["point"]
     if font:
         layer["font"] = dict(font)
     if label:
@@ -829,20 +1076,46 @@ def _build_layer(
 def _store_layer(
     fig: RepelFigure, layer: dict[str, Any], events: list[str] | None
 ) -> None:
-    """Add ``layer`` to the figure's config; ``events`` None keeps the current."""
+    """Add ``layer`` to the figure's config; ``events`` None keeps the current.
+
+    A layer with the name of one already stored replaces it in place.
+    """
+    meta = _meta_dict(fig)
+    existing = meta.get(META_KEY) or {}
+    layers = list(existing.get("layers", []))
+    names = [stored.get("name") for stored in layers]
+    if layer.get("name") is not None and layer["name"] in names:
+        layers[names.index(layer["name"])] = layer
+    else:
+        layers.append(layer)
+    if events is None:
+        events = existing.get("on", list(EVENTS))
+    _write_config(fig, meta, layers, events)
+
+
+def _meta_dict(fig: go.Figure) -> dict[str, Any]:
     meta = fig.layout.meta
     if meta is None:
-        meta = {}
-    elif not isinstance(meta, Mapping):
+        return {}
+    if not isinstance(meta, Mapping):
         raise ValueError(
             "layout.meta is already set to a non-dict value; repelly stores its "
             "configuration in layout.meta and needs it to be a dict"
         )
+    return dict(meta)
 
-    existing = meta.get(META_KEY) or {}
-    layers = [*existing.get("layers", []), layer]
-    if events is None:
-        events = existing.get("on", list(EVENTS))
+
+def _write_config(
+    fig: go.Figure,
+    meta: dict[str, Any],
+    layers: list[dict[str, Any]],
+    events: list[str],
+) -> None:
+    """Store ``layers`` in ``fig``, or remove repelly's entry if there are none."""
+    others = {key: value for key, value in meta.items() if key != META_KEY}
+    if not layers:
+        fig.layout.meta = others or None
+        return
     config: dict[str, Any] = {
         "schema": SCHEMA_VERSION,
         "layers": layers,
@@ -855,4 +1128,52 @@ def _store_layer(
 
     canonical = json.dumps(config, sort_keys=True, default=str).encode()
     config["hash"] = hashlib.sha1(canonical, usedforsecurity=False).hexdigest()
-    fig.layout.meta = {**dict(meta), META_KEY: config}
+    fig.layout.meta = {**others, META_KEY: config}
+
+
+def remove_repel(
+    fig: FigureLike, name: str | Iterable[str] | None = None
+) -> RepelFigure:
+    """Return a copy of ``fig`` without repelling labels.
+
+    Parameters
+    ----------
+    fig:
+        A figure, or a figure dict such as a Dash callback receives as a
+        graph's ``figure``. It is not modified.
+    name:
+        Remove only the labels added under this name, or under any of these
+        names. ``None`` removes all of them.
+
+    Labels already drawn into the figure's annotations, as a figure taken back
+    from a Dash graph has them, are removed too.
+    """
+    result = _as_repel_copy(fig)
+    meta = _meta_dict(result)
+    existing = meta.get(META_KEY) or {}
+    layers = list(existing.get("layers", []))
+    if name is None:
+        kept: list[dict[str, Any]] = []
+        prefixes = (NAME_PREFIX,)
+    else:
+        wanted = {name} if isinstance(name, str) else set(name)
+        present = {layer.get("name") for layer in layers}
+        missing = sorted(wanted - present)
+        if missing:
+            raise ValueError(
+                f"no labels named {missing}; the figure has "
+                f"{sorted(n for n in present if n is not None)}"
+            )
+        kept = [layer for layer in layers if layer.get("name") not in wanted]
+        prefixes = tuple(f"{NAME_PREFIX}{n}-" for n in wanted)
+    if not kept:
+        prefixes = (NAME_PREFIX,)
+
+    _write_config(result, meta, kept, existing.get("on", list(EVENTS)))
+    annotations = result.layout.annotations or ()
+    result.layout.annotations = [
+        annotation
+        for annotation in annotations
+        if not (annotation.name or "").startswith(prefixes)
+    ]
+    return result

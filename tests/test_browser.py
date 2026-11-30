@@ -10,15 +10,19 @@
 from __future__ import annotations
 
 import re
+from types import SimpleNamespace
 
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import plotly.io as pio
 import pytest
+from plotly.offline import get_plotlyjs
 from plotly.subplots import make_subplots
 
+import repelly
 from repelly import __version__, add_label_repel, add_text_repel, bake
+from repelly._renderers import iframe_html
 from repelly._runtime import runtime_js
 
 pytestmark = pytest.mark.browser
@@ -197,7 +201,7 @@ def test_notebook_iframe_renders_labels(page, tmp_path):
     labelled = add_text_repel(fig, xs, ys, names, max_overlaps=None)
     target = tmp_path / "host.html"
     target.write_text(
-        f"<!doctype html><body>{labelled._iframe_html(True, {})}</body>",
+        f"<!doctype html><body>{iframe_html(labelled, SimpleNamespace(include_plotlyjs=True))}</body>",
         encoding="utf-8",
     )
     page.goto(target.as_uri())
@@ -215,9 +219,93 @@ def test_show_passes_runtime_to_browser_renderer(monkeypatch):
         lambda html, *args, **kwargs: opened.append(html),
     )
     fig = go.Figure(go.Scatter(x=[1], y=[1], mode="markers"))
-    add_text_repel(fig, [1], [1], ["a"]).show(renderer="browser")
-    assert len(opened) == 1
-    assert "window.repelly.attach" in opened[0]
+    labelled = add_text_repel(fig, [1], [1], ["a"])
+    labelled.show(renderer="browser")
+    pio.show(go.Figure(labelled), renderer="browser")
+    assert len(opened) == 2
+    assert all("window.repelly.attach" in html for html in opened)
+
+
+def test_plain_figure_html_renders_labels(page, tmp_path):
+    fig, xs, ys, names = dense_figure(8)
+    plain = go.Figure(add_text_repel(fig, xs, ys, names, max_overlaps=None))
+    target = tmp_path / "plot.html"
+    repelly.write_html(plain, target, include_plotlyjs=True)
+    page.goto(target.as_uri())
+    wait_settled(page)
+    assert page.evaluate(COUNT_OURS) == 8
+    assert overlaps(page.evaluate(BOXES)) == []
+
+
+def test_patched_plotly_export_renders_labels(page, tmp_path):
+    fig, xs, ys, names = dense_figure(8)
+    plain = go.Figure(add_text_repel(fig, xs, ys, names, max_overlaps=None))
+    repelly.patch_plotly()
+    try:
+        render(page, plain, tmp_path)
+    finally:
+        repelly.patch_plotly(False)
+    assert page.evaluate(COUNT_OURS) == 8
+
+
+def test_graph_keeps_its_plotly_when_another_copy_loads(page, tmp_path):
+    # The JupyterLab sequence: repelly's script runs first, the extension then
+    # loads its Plotly, and Plotly's notebook renderer loads a second copy that
+    # replaces window.Plotly. The extension keeps drawing with its own copy,
+    # which is the only one that can edit its graphs.
+    fig, xs, ys, names = dense_figure(6)
+    labelled = add_text_repel(fig, xs, ys, names, max_overlaps=None)
+    target = tmp_path / "two.html"
+    target.write_text(
+        "<!doctype html><body>"
+        f"<script>{runtime_js()}\nwindow.repelly.autoAttach();</script>"
+        '<div id="first"></div></body>',
+        encoding="utf-8",
+    )
+    page.goto(target.as_uri())
+    page.add_script_tag(content=get_plotlyjs())
+    page.evaluate("() => { window.firstPlotly = window.Plotly; }")
+    page.add_script_tag(content=get_plotlyjs())
+    assert page.evaluate("() => window.Plotly !== window.firstPlotly")
+    page.evaluate(
+        f"() => {{ const fig = {labelled.to_json()};"
+        "return firstPlotly.newPlot('first', fig.data, fig.layout); }"
+    )
+    wait_settled(page)
+    assert page.evaluate(COUNT_OURS) == 6
+    # A zoom that hides three points makes repelly redraw its labels through
+    # Plotly rather than move them in place.
+    page.evaluate(
+        "() => firstPlotly.relayout(document.getElementById('first'), "
+        "{'xaxis.range': [0.99, 1.05], 'yaxis.range': [0.98, 1.05]})"
+    )
+    page.wait_for_timeout(200)
+    wait_settled(page)
+    assert page.evaluate(COUNT_OURS) == 3
+    assert page.console_errors == []
+
+
+def test_native_script_attaches_to_a_chart_drawn_after_it(page, tmp_path):
+    # JupyterLab: the runtime is displayed just before Plotly's own chart output,
+    # so it must find a chart that appears later in the same page.
+    fig, xs, ys, names = dense_figure(6)
+    labelled = add_text_repel(fig, xs, ys, names, max_overlaps=None)
+    target = tmp_path / "lab.html"
+    target.write_text(
+        "<!doctype html><body>"
+        f"<script>{get_plotlyjs()}</script>"
+        f"<script>{runtime_js()}\nwindow.repelly.autoAttach();</script>"
+        '<div id="later"></div>'
+        "<script>setTimeout(function () {"
+        f"var fig = {labelled.to_json()};"
+        "Plotly.newPlot('later', fig.data, fig.layout);"
+        "}, 300);</script></body>",
+        encoding="utf-8",
+    )
+    page.goto(target.as_uri())
+    wait_settled(page)
+    assert page.evaluate(COUNT_OURS) == 6
+    assert page.console_errors == []
 
 
 @pytest.mark.parametrize(
@@ -861,12 +949,16 @@ def marker_carpet():
 def test_label_on_a_data_point_is_not_called_an_overlap(page, tmp_path):
     messages = collect_warnings(page)
     render(page, add_text_repel(marker_carpet(), [0.5], [0.5], ["label"]), tmp_path)
-    assert [m for m in messages if "1 labels still cover a data point" in m]
+    assert [
+        m
+        for m in messages
+        if "1 labels still cover a point, line or other element" in m
+    ]
     assert not [m for m in messages if "still overlap" in m]
 
 
 def test_bake_reports_labels_on_data_points(chrome_path):
-    with pytest.warns(UserWarning, match="still cover a data point"):
+    with pytest.warns(UserWarning, match="still cover a point, line"):
         bake(add_text_repel(marker_carpet(), [0.5], [0.5], ["label"]))
 
 
@@ -876,7 +968,7 @@ def test_iframe_explains_when_plotly_cannot_load(page, tmp_path):
     labelled = add_text_repel(fig, [1], [1], ["a"])
     target = tmp_path / "host.html"
     target.write_text(
-        f"<!doctype html><body>{labelled._iframe_html('cdn', {})}</body>",
+        f"<!doctype html><body>{iframe_html(labelled, SimpleNamespace(include_plotlyjs='cdn'))}</body>",
         encoding="utf-8",
     )
     page.goto(target.as_uri())
@@ -890,7 +982,7 @@ def test_iframe_shows_no_message_when_plotly_loads(page, tmp_path):
     labelled = add_text_repel(fig, [1], [1], ["a"])
     target = tmp_path / "host.html"
     target.write_text(
-        f"<!doctype html><body>{labelled._iframe_html(True, {})}</body>",
+        f"<!doctype html><body>{iframe_html(labelled, SimpleNamespace(include_plotlyjs=True))}</body>",
         encoding="utf-8",
     )
     page.goto(target.as_uri())
@@ -900,7 +992,30 @@ def test_iframe_shows_no_message_when_plotly_loads(page, tmp_path):
 
 
 def test_missing_global_plotly_warns_instead_of_failing(page, tmp_path):
+    # A page that draws with a Plotly it never makes global, such as an app
+    # bundling its own copy, gives repelly nothing to place labels with.
     messages = collect_warnings(page)
+    fig = go.Figure(go.Scatter(x=[1, 2, 3], y=[1, 2, 3], mode="markers"))
+    labelled = add_text_repel(fig, [1, 2, 3], [1, 2, 3], list("abc"))
+    target = tmp_path / "hidden.html"
+    target.write_text(
+        "<!doctype html><body>"
+        f"<script>{get_plotlyjs()}</script>"
+        "<script>window.hiddenPlotly = window.Plotly; delete window.Plotly;</script>"
+        f"<script>{runtime_js()}\nwindow.repelly.autoAttach();</script>"
+        '<div id="g"></div>'
+        f"<script>var fig = {labelled.to_json()};"
+        "hiddenPlotly.newPlot('g', fig.data, fig.layout);</script></body>",
+        encoding="utf-8",
+    )
+    page.goto(target.as_uri())
+    page.wait_for_timeout(600)
+    assert [m for m in messages if "does not expose Plotly" in m]
+    assert page.evaluate(COUNT_OURS) == 0
+    assert page.console_errors == []
+
+
+def test_graph_keeps_its_plotly_after_the_global_goes(page, tmp_path):
     fig = go.Figure(go.Scatter(x=[1, 2, 3], y=[1, 2, 3], mode="markers"))
     render(page, add_text_repel(fig, [1, 2, 3], [1, 2, 3], list("abc")), tmp_path)
     page.evaluate(f"""() => {{
@@ -908,8 +1023,10 @@ def test_missing_global_plotly_warns_instead_of_failing(page, tmp_path):
       delete window.Plotly;
       return plotly.relayout({GD}, {{'xaxis.range': [0.8, 2.6]}});
     }}""")
-    page.wait_for_timeout(400)
-    assert [m for m in messages if "does not expose Plotly" in m]
+    page.wait_for_timeout(200)
+    wait_settled(page)
+    # Point 3 left the view; its label goes, through the graph's own Plotly.
+    assert page.evaluate(COUNT_OURS) == 2
     assert page.console_errors == []
 
 
@@ -987,10 +1104,20 @@ def crowded_figure(kind):
         return add_label_repel(
             fig, xs, ys, names, label={"bgcolor": "lightyellow", "borderwidth": 2}
         )
+    if kind == "interactive":
+        return add_label_repel(
+            fig,
+            xs,
+            ys,
+            names,
+            name="genes",
+            hovertext=[f"about {n}" for n in names],
+            clickable=True,
+        )
     return add_text_repel(fig, xs, ys, names)
 
 
-@pytest.mark.parametrize("kind", ["text", "boxed", "log"])
+@pytest.mark.parametrize("kind", ["text", "boxed", "log", "interactive"])
 def test_zoom_moves_labels_in_place_as_plotly_would_draw_them(page, tmp_path, kind):
     render(page, crowded_figure(kind), tmp_path)
     page.evaluate(SPY_LABEL_RELAYOUTS)
@@ -1082,3 +1209,317 @@ def test_labels_are_solved_again_when_fonts_load(page, tmp_path):
     page.wait_for_function("() => window.__solves > 0", timeout=5000)
     wait_settled(page)
     assert page.console_errors == []
+
+
+def label_centre(page, text):
+    box = next(b for b in page.evaluate(BOXES) if b["text"] == text)
+    return (box["left"] + box["right"]) / 2, (box["top"] + box["bottom"]) / 2
+
+
+def interactive_figure():
+    fig = go.Figure(go.Scatter(x=[1, 2, 3], y=[1, 2, 3], mode="markers"))
+    return add_label_repel(
+        fig,
+        [1, 2, 3],
+        [1, 2, 3],
+        ["alpha", "beta", "gamma"],
+        name="genes",
+        hovertext=["first gene", "", "third gene"],
+        hoverlabel={"bgcolor": "rgb(255, 250, 205)"},
+        clickable=True,
+    )
+
+
+def hover_text(page):
+    return page.evaluate(
+        "() => Array.from(document.querySelectorAll('.hoverlayer .hovertext'))"
+        ".map(node => node.textContent).join('|')"
+    )
+
+
+def test_labels_show_their_hover_text(page, tmp_path):
+    render(page, interactive_figure(), tmp_path)
+    assert [a["name"] for a in ours(page)] == [
+        "repelly-genes-0",
+        "repelly-genes-1",
+        "repelly-genes-2",
+    ]
+    page.mouse.move(*label_centre(page, "alpha"))
+    page.wait_for_function(
+        "() => document.querySelector('.hoverlayer .hovertext') !== null"
+    )
+    assert hover_text(page) == "first gene"
+    background = page.evaluate(
+        "() => document.querySelector('.hoverlayer .hovertext path').style.fill"
+    )
+    assert background == "rgb(255, 250, 205)"
+
+    # An empty entry shows no hover text.
+    page.mouse.move(5, 5)
+    page.wait_for_timeout(200)
+    page.mouse.move(*label_centre(page, "beta"))
+    page.wait_for_timeout(300)
+    assert hover_text(page) == ""
+    assert page.console_errors == []
+
+
+def test_hover_text_follows_labels_moved_in_place(page, tmp_path):
+    render(page, crowded_figure("interactive"), tmp_path)
+    page.evaluate(SPY_LABEL_RELAYOUTS)
+    zoom(page, 0.97)
+    assert page.evaluate("() => window.__labelRelayouts") == 0
+    page.mouse.move(*label_centre(page, "gene-17"))
+    page.wait_for_function(
+        "() => document.querySelector('.hoverlayer .hovertext') !== null"
+    )
+    assert hover_text(page) == "about gene-17"
+
+
+def test_clicking_a_label_fires_plotly_clickannotation(page, tmp_path):
+    render(page, interactive_figure(), tmp_path)
+    page.evaluate(
+        f"() => {{ window.__clicks = [];"
+        f"{GD}.on('plotly_clickannotation', e => window.__clicks.push(e.annotation.name)); }}"
+    )
+    page.mouse.click(*label_centre(page, "gamma"))
+    page.mouse.click(*label_centre(page, "beta"))
+    assert page.evaluate("() => window.__clicks") == [
+        "repelly-genes-2",
+        "repelly-genes-1",
+    ]
+
+
+def test_labels_without_clickable_capture_no_clicks(page, tmp_path):
+    fig = go.Figure(go.Scatter(x=[1, 2], y=[1, 2], mode="markers"))
+    render(page, add_text_repel(fig, [1, 2], [1, 2], ["alpha", "beta"]), tmp_path)
+    assert all("captureevents" not in a for a in ours(page))
+    assert all("hovertext" not in a for a in ours(page))
+
+
+# Lines, shapes, annotations and legends as obstacles
+
+# Label boxes in screen pixels, from the annotations repelly drew.
+LABEL_BOXES = f"""() => {{
+  const gd = {GD};
+  return Array.from(gd.querySelectorAll('g.annotation')).filter(node => {{
+    const options = gd._fullLayout.annotations[Number(node.getAttribute('data-index'))];
+    return options && (options.name || '').startsWith('repelly-');
+  }}).map(node => {{
+    const r = node.querySelector('rect.bg').getBoundingClientRect();
+    return [r.left, r.top, r.right, r.bottom];
+  }});
+}}"""
+
+# Points every 2 px along the drawn paths that match a selector.
+PATH_POINTS = """(selector) => {
+  const points = [];
+  document.querySelectorAll(selector).forEach(path => {
+    const m = path.getScreenCTM();
+    const length = path.getTotalLength();
+    for (let s = 0; s <= length; s += 2) {
+      const p = path.getPointAtLength(s);
+      points.push([m.a * p.x + m.c * p.y + m.e, m.b * p.x + m.d * p.y + m.f]);
+    }
+  });
+  return points;
+}"""
+
+BOX_OF = """(selector) => Array.from(document.querySelectorAll(selector)).map(el => {
+  const r = el.getBoundingClientRect();
+  return [r.left, r.top, r.right, r.bottom];
+})"""
+
+
+def labels_on_paths(page, selector):
+    """How many labels cover a point of a drawn path, by more than a pixel."""
+    points = page.evaluate(PATH_POINTS, selector)
+    return sum(
+        any(b[0] + 1 < x < b[2] - 1 and b[1] + 1 < y < b[3] - 1 for x, y in points)
+        for b in page.evaluate(LABEL_BOXES)
+    )
+
+
+def labels_on_boxes(page, selector):
+    """How many labels overlap an element matching a selector."""
+    boxes = page.evaluate(BOX_OF, selector)
+    return sum(
+        any(
+            a[0] < b[2] - 1 and b[0] < a[2] - 1 and a[1] < b[3] - 1 and b[1] < a[3] - 1
+            for b in boxes
+        )
+        for a in page.evaluate(LABEL_BOXES)
+    )
+
+
+def wave_lines(shape="linear", offset=2.5, **options):
+    """Four waves, labelled at points of the second; ``offset`` spaces them."""
+    import math
+
+    xs = [i / 20 for i in range(201)]
+    fig = go.Figure()
+    for k in range(4):
+        ys = [math.sin(x * (1 + 0.3 * k) + k) + k * offset for x in xs]
+        fig.add_trace(go.Scatter(x=xs, y=ys, mode="lines", line_shape=shape))
+    fig.update_layout(width=800, height=500, showlegend=False)
+    picks = list(range(5, 200, 16))
+    return add_text_repel(
+        fig,
+        [xs[i] for i in picks],
+        [math.sin(xs[i] * 1.3 + 1) + offset for i in picks],
+        [f"peak {i}" for i in picks],
+        max_overlaps=None,
+        **options,
+    )
+
+
+def label_pairs_overlapping(page):
+    return len(overlaps(page.evaluate(BOXES)))
+
+
+@pytest.mark.parametrize("shape", ["linear", "hv", "spline"])
+def test_labels_keep_off_lines(page, tmp_path, shape):
+    render(page, wave_lines(shape), tmp_path)
+    assert page.evaluate(COUNT_OURS) == 13
+    assert labels_on_paths(page, ".scatterlayer .js-line") == 0
+    assert label_pairs_overlapping(page) == 0
+    assert page.console_errors == []
+
+
+def test_avoid_lines_false_lets_labels_cover_lines(page, tmp_path):
+    render(page, wave_lines(avoid_lines=False), tmp_path)
+    assert labels_on_paths(page, ".scatterlayer .js-line") > 0
+
+
+def test_crowded_lines_never_cost_label_overlaps(page, tmp_path):
+    # Crossing waves leave gaps barely taller than a label. Labels that find no
+    # gap cover a line rather than each other, without a warning.
+    messages = collect_warnings(page)
+    render(page, wave_lines(offset=0, avoid_lines=False), tmp_path)
+    ignoring = labels_on_paths(page, ".scatterlayer .js-line")
+    render(page, wave_lines(offset=0), tmp_path)
+    avoiding = labels_on_paths(page, ".scatterlayer .js-line")
+    assert label_pairs_overlapping(page) == 0
+    assert avoiding <= ignoring // 2
+    assert not [m for m in messages if "cover a point" in m]
+
+
+def test_lines_with_gaps_and_scattergl(page, tmp_path):
+    xs = list(range(40))
+    ys = [None if i % 10 == 5 else (i % 7) for i in xs]
+    fig = go.Figure(go.Scattergl(x=xs, y=ys, mode="lines+markers"))
+    picks = [i for i in xs if ys[i] is not None][::4]
+    render(
+        page,
+        add_text_repel(fig, picks, [ys[i] for i in picks], [f"p{i}" for i in picks]),
+        tmp_path,
+    )
+    assert page.evaluate(COUNT_OURS) == len(picks)
+    assert page.console_errors == []
+
+
+def crowd_near(y_line):
+    xs = [1 + 0.05 * i for i in range(20)]
+    ys = [y_line + (0.02 if i % 2 else -0.02) for i in range(20)]
+    fig = go.Figure(go.Scatter(x=xs, y=ys, mode="markers"))
+    fig.update_layout(width=800, height=500, yaxis_range=[0, 2])
+    return fig, xs, ys
+
+
+def test_labels_keep_off_threshold_lines(page, tmp_path):
+    fig, xs, ys = crowd_near(1)
+    fig.add_hline(y=1, line_width=2, line_dash="dash")
+    fig.add_vline(x=1.5, line_width=2)
+    names = [f"g{i}" for i in range(20)]
+    render(page, add_text_repel(fig, xs, ys, names, max_overlaps=None), tmp_path)
+    assert labels_on_paths(page, ".shapelayer path") == 0
+
+
+def test_filled_bands_do_not_move_labels(page, tmp_path):
+    fig, xs, ys = crowd_near(1)
+    names = [f"g{i}" for i in range(20)]
+    render(page, add_text_repel(fig, xs, ys, names), tmp_path)
+    plain = {a["name"]: (a["ax"], a["ay"]) for a in ours(page)}
+    fig.add_vrect(x0=1.2, x1=1.6, fillcolor="orange", opacity=0.3, line_width=0)
+    render(page, add_text_repel(fig, xs, ys, names), tmp_path)
+    assert {a["name"]: (a["ax"], a["ay"]) for a in ours(page)} == plain
+
+
+def annotated_crowd(**options):
+    fig, xs, ys = crowd_near(1)
+    fig.add_annotation(
+        x=1.45,
+        y=1.08,
+        text="An important<br>region of interest",
+        showarrow=True,
+        ax=0,
+        ay=-30,
+        bgcolor="white",
+        bordercolor="black",
+        borderwidth=1,
+    )
+    names = [f"g{i}" for i in range(20)]
+    return add_text_repel(fig, xs, ys, names, max_overlaps=None, **options)
+
+
+USER_ANNOTATION_BG = "g.annotation[data-index='0'] rect.bg"
+
+
+def test_labels_keep_off_the_users_annotations(page, tmp_path):
+    render(page, annotated_crowd(), tmp_path)
+    assert labels_on_boxes(page, USER_ANNOTATION_BG) == 0
+    assert (
+        labels_on_paths(page, "g.annotation[data-index='0'] .annotation-arrow-g path")
+        == 0
+    )
+
+
+def test_avoid_layout_false_lets_labels_cover_annotations(page, tmp_path):
+    render(page, annotated_crowd(avoid_layout=False), tmp_path)
+    assert labels_on_boxes(page, USER_ANNOTATION_BG) > 0
+
+
+def test_moving_an_annotation_solves_again(page, tmp_path):
+    render(page, annotated_crowd(), tmp_path)
+    page.evaluate(
+        f"() => Plotly.relayout({GD}, {{'annotations[0].y': 0.9, 'annotations[0].ay': 40}})"
+    )
+    page.wait_for_timeout(200)
+    wait_settled(page)
+    assert labels_on_boxes(page, USER_ANNOTATION_BG) == 0
+
+
+def test_labels_keep_off_a_legend_inside_the_plot(page, tmp_path):
+    xs = [0.05 * i for i in range(20)]
+    fig = go.Figure(
+        [
+            go.Scatter(
+                x=xs,
+                y=[1.9 - 0.01 * i for i in range(20)],
+                mode="markers",
+                name="upper series",
+            ),
+            go.Scatter(x=xs, y=[0.2] * 20, mode="markers", name="lower series"),
+        ]
+    )
+    fig.update_layout(
+        width=800,
+        height=500,
+        yaxis_range=[0, 2],
+        showlegend=True,
+        legend={
+            "x": 0.01,
+            "y": 0.99,
+            "bgcolor": "white",
+            "bordercolor": "black",
+            "borderwidth": 1,
+        },
+    )
+    names = [f"upper {i}" for i in range(20)]
+    render(
+        page,
+        add_text_repel(
+            fig, xs, [1.9 - 0.01 * i for i in range(20)], names, max_overlaps=None
+        ),
+        tmp_path,
+    )
+    assert labels_on_boxes(page, ".legend > rect.bg") == 0

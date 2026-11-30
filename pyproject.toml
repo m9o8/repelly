@@ -27,7 +27,7 @@ classifiers = [
     "Programming Language :: Python :: 3.15",
     "Topic :: Scientific/Engineering :: Visualization",
 ]
-dependencies = ["plotly>=6.2"]
+dependencies = ["narwhals>=1.15.1", "plotly>=6.2"]
 
 [project.optional-dependencies]
 static = ["kaleido>=1.0"]
@@ -40,7 +40,16 @@ Repository = "https://github.com/m9o8/repelly"
 Issues = "https://github.com/m9o8/repelly/issues"
 
 [dependency-groups]
-test = ["ipython", "numpy", "pandas", "playwright", "pytest"]
+test = [
+    "ipython",
+    "nbformat",
+    "numpy",
+    "pandas",
+    "playwright",
+    "polars",
+    "pyarrow",
+    "pytest",
+]
 
 [tool.hatch.version]
 path = "src/repelly/__init__.py"
@@ -113,6 +122,10 @@ python = "3.10.*"
 
 [tool.pixi.feature.min.pypi-dependencies]
 plotly = "==6.2.0"
+narwhals = "==1.15.1"
+# Data frame libraries from the time of that narwhals release.
+polars = "==1.14.0"
+pyarrow = "==18.0.0"
 dash = "==3.0.0"
 streamlit = "==1.52.0"
 

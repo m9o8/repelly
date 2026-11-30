@@ -24,9 +24,9 @@ from typing import Any
 import plotly.graph_objects as go
 import plotly.io as pio
 
+from repelly._output import META_KEY, PLOTLY_IO
 from repelly._runtime import merge_post_script
 
-META_KEY = "repelly"
 _TIMEOUT_SECONDS = 120
 _VIRTUAL_TIME_MS = 30000
 
@@ -93,7 +93,10 @@ def bake(
     height = height or baked.layout.height or pio.defaults.default_height
     baked.update_layout(width=width, height=height)
 
-    page = baked.to_html(
+    # Plotly's own function: a patched plotly.io.to_html would add the runtime
+    # a second time.
+    page = PLOTLY_IO["to_html"](
+        baked,
         full_html=True,
         include_plotlyjs=True,
         animation_opts=None,
@@ -135,7 +138,7 @@ def _warn_about_labels(stats: dict[str, int]) -> None:
     on_points = stats.get("onPoints", 0)
     if on_points:
         warnings.warn(
-            f"{on_points} repelly labels still cover a data point; "
+            f"{on_points} repelly labels still cover a point, line or other element; "
             "there may be no free space nearby",
             stacklevel=3,
         )

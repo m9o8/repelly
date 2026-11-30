@@ -14,12 +14,12 @@ import threading
 
 import plotly.graph_objects as go
 import pytest
-from dash import Dash, Input, Output, dcc, html
+from dash import Dash, Input, Output, State, dcc, html
 from flask import Flask
 from werkzeug.serving import make_server
 
 import repelly.dash as repelly_dash
-from repelly import __version__, add_text_repel
+from repelly import __version__, add_text_repel, clicked_label, remove_repel
 
 GD = "document.querySelector('#graph .js-plotly-plot')"
 LABELS = f"""() => {{
@@ -114,6 +114,89 @@ def test_url_prefix_is_respected(page):
     try:
         page.goto(f"http://127.0.0.1:{server.server_port}/nested/")
         wait_for_labels(page, ["first", "second"])
+    finally:
+        server.shutdown()
+
+
+def interactive_app():
+    """Clickable labels, a named set a button replaces, and one it removes."""
+    app = Dash(__name__)
+    repelly_dash.init_app(app)
+    points = [1, 2, 3]
+    fig = go.Figure(go.Scatter(x=points, y=points, mode="markers"))
+    fig = add_text_repel(
+        fig,
+        points,
+        points,
+        ["alpha", "beta", "gamma"],
+        name="genes",
+        ids=["g1", "g2", "g3"],
+        clickable=True,
+    )
+    fig = add_text_repel(fig, [1.5], [2.5], ["note"], name="notes")
+    app.layout = html.Div(
+        [
+            html.Button("replace", id="replace", n_clicks=0),
+            html.Button("remove", id="remove", n_clicks=0),
+            html.Div(id="clicked"),
+            dcc.Graph(id="graph", figure=fig),
+        ]
+    )
+
+    @app.callback(
+        Output("clicked", "children"),
+        Input("graph", "clickAnnotationData"),
+        State("graph", "figure"),
+        prevent_initial_call=True,
+    )
+    def show_click(click, figure):
+        label = clicked_label(figure, click)
+        return "none" if label is None else f"{label.name}:{label.id}:{label.text}"
+
+    @app.callback(
+        Output("graph", "figure"),
+        Input("replace", "n_clicks"),
+        Input("remove", "n_clicks"),
+        State("graph", "figure"),
+        prevent_initial_call=True,
+    )
+    def edit(_replace, _remove, figure):
+        from dash import ctx
+
+        if ctx.triggered_id == "remove":
+            return remove_repel(figure, "notes")
+        return add_text_repel(
+            figure, [3], [3], ["delta"], name="genes", ids=["g4"], clickable=True
+        )
+
+    return app
+
+
+@pytest.mark.browser
+def test_dash_click_replace_and_remove_by_name(page):
+    server = serve(interactive_app())
+    try:
+        page.goto(f"http://127.0.0.1:{server.server_port}/")
+        wait_for_labels(page, ["alpha", "beta", "gamma", "note"])
+
+        page.locator(".annotation-text", has_text="beta").click()
+        page.wait_for_function(
+            "() => document.querySelector('#clicked').textContent !== ''"
+        )
+        assert page.inner_text("#clicked") == "genes:g2:beta"
+
+        # The figure comes back from the browser with the drawn labels in it.
+        page.click("#replace")
+        wait_for_labels(page, ["delta", "note"])
+        page.locator(".annotation-text", has_text="delta").click()
+        page.wait_for_function(
+            "() => document.querySelector('#clicked').textContent.endsWith('delta')"
+        )
+        assert page.inner_text("#clicked") == "genes:g4:delta"
+
+        page.click("#remove")
+        wait_for_labels(page, ["delta"])
+        assert page.console_errors == []
     finally:
         server.shutdown()
 
